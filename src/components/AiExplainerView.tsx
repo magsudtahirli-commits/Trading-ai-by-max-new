@@ -602,9 +602,9 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           const utt = new SpeechSynthesisUtterance(chunks[idx]);
           utt.lang = voice?.lang || 'en-US';
           if (voice) utt.voice = voice;
-          // Natural human pacing and warm tone
-          utt.rate = 1.0;
-          utt.pitch = looksKnownMale ? 0.96 : 0.88;
+          // Keep the selected voice's natural pitch and use a measured conversational pace.
+          utt.rate = 0.97;
+          utt.pitch = looksKnownMale ? 1 : 0.96;
           utt.onend = () => speakChunk(idx + 1);
           utt.onerror = () => {
             if (token === speechTokenRef.current) setSpeakingId(null);
@@ -1413,8 +1413,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           const utt = new SpeechSynthesisUtterance(next);
           utt.lang = voice?.lang || 'en-US';
           if (voice) utt.voice = voice;
-          utt.rate = 1.02;
-          utt.pitch = looksKnownMale ? 0.96 : 0.88;
+          utt.rate = 0.97;
+          utt.pitch = looksKnownMale ? 1 : 0.96;
           utt.onend = () => {
             liveSpeech.playing = false;
             pumpLiveSpeech();

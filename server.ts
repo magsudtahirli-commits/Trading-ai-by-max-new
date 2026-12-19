@@ -2027,7 +2027,7 @@ async function startServer() {
               {
                 type: 'speech_metadata',
                 style:
-                  'Warm, confident, authentic human professional man — sounds like a sharp senior financial strategist speaking naturally to a client. Smooth deep baritone, clear natural cadence, realistic pauses between sentences and rows, zero robotic flatness.',
+                  'A warm, confident adult male professional speaking one-to-one with a client. Use a clear, relaxed, naturally resonant voice and conversational pacing, with subtle pauses at sentence breaks. Sound thoughtful and human, not announcer-like, overly deep, or robotic.',
               },
             ],
           },
