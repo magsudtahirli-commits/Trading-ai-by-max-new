@@ -114,6 +114,31 @@ function getAudioGeminiClient(): GoogleGenAI | null {
   return cachedAudioAi;
 }
 
+function convertPcmToWav(audioData: Buffer, mimeType: string): Buffer {
+  const bitsPerSample = Number(mimeType.match(/audio\/L(\d+)/i)?.[1] || 16);
+  const sampleRate = Number(mimeType.match(/rate=(\d+)/i)?.[1] || 24000);
+  const channels = 1;
+  const bytesPerSample = bitsPerSample / 8;
+  const blockAlign = channels * bytesPerSample;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + audioData.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * blockAlign, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(audioData.length, 40);
+
+  return Buffer.concat([header, audioData]);
+}
+
 const XPL_CHAT_COMPLETIONS_URL = 'https://api.experientiallabs.ai/v1/chat/completions';
 const XPL_DEFAULT_MODELS = [
   'gemma-4-31b-it',
@@ -2084,7 +2109,7 @@ async function startServer() {
     }
   });
 
-  // API Route: Studio-quality professional male TTS via Gemini Interactions API (v1beta)
+  // API Route: Stream professional male speech from Gemini TTS (v1beta)
   app.post('/api/ai/tts', async (req, res) => {
     try {
       const audioAi = getAudioGeminiClient();
@@ -2098,42 +2123,59 @@ async function startServer() {
         return res.status(400).json({ error: 'No text provided for speech synthesis.' });
       }
       const clippedText = rawText.slice(0, 1800);
-      const interaction = await audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
+      const audioChunks: Buffer[] = [];
+      let mimeType = '';
+      const stream = await audioAi.models.generateContentStream({
+        model: 'gemini-3.8-flash-tts',
+        contents: [
           {
-            type: 'text',
-            text: clippedText,
-            annotations: [
+            role: 'user',
+            parts: [
               {
-                type: 'speech_metadata',
-                style:
-                  'Calm, articulate, authoritative senior male financial desk strategist; warm deep baritone, measured executive pacing, crisp professional diction.',
+                text: clippedText,
+                speechMetadata: {
+                  style:
+                    'A warm, confident professional man speaking naturally to a client. Clear, relaxed, conversational pacing with subtle pauses at sentence breaks. Sound thoughtful and human, not announcer-like or robotic.',
+                },
               },
             ],
           },
         ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice: 'Charon',
+        config: {
+          temperature: 1,
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: 'Fola',
+              },
             },
-          ],
+          },
         },
-        store: false,
       });
 
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
+      for await (const chunk of stream) {
+        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+          if (part.inlineData?.data) {
+            audioChunks.push(Buffer.from(part.inlineData.data, 'base64'));
+            mimeType ||= part.inlineData.mimeType || '';
+          }
+        }
+      }
+
+      if (audioChunks.length === 0) {
         return res.status(502).json({ error: 'No audio returned by voice synthesis model.' });
       }
 
+      const audioData = Buffer.concat(audioChunks);
+      const wavAudio = mimeType.toLowerCase().startsWith('audio/wav')
+        ? audioData
+        : convertPcmToWav(audioData, mimeType);
+
       return res.json({
-        audioBase64: audio.data,
-        mimeType: audio.mime_type || 'audio/wav',
-        voice: 'Charon',
+        audioBase64: wavAudio.toString('base64'),
+        mimeType: 'audio/wav',
+        voice: 'Fola',
       });
     } catch (err: any) {
       const msg = err?.message ? String(err.message) : 'Failed to synthesize speech.';
