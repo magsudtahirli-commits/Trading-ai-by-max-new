@@ -10,11 +10,6 @@ import { computeProjectedMove } from '../engine/orderExecution';
 import { normalizeSymbol } from '../engine/universe';
 import { safeReadJsonResponse } from '../engine/streamUtils';
 import { asOfPayload, getAsOfMs } from '../engine/timeTravel';
-import {
-  chunkTextForSpeech,
-  selectProfessionalMaleVoice,
-  stripMarkdownForSpeech,
-} from '../engine/voiceUtils';
 import { useTimeTravel } from './TimeTravelPanel';
 import {
   AlertTriangle,
@@ -28,8 +23,6 @@ import {
   Send,
   Sparkles,
   Square,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 
@@ -367,8 +360,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [autoSpeak, setAutoSpeak] = useState<boolean>(false);
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [listening, setListening] = useState<boolean>(false);
   const [transcribing, setTranscribing] = useState<boolean>(false);
   const [micLevel, setMicLevel] = useState<number>(0);
@@ -396,11 +387,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
-  const speechTokenRef = useRef<number>(0);
-  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
-  const ttsAbortRef = useRef<AbortController | null>(null);
-  const ttsCacheRef = useRef<Map<string, string[]>>(new Map());
-  const autoSpeakRef = useRef<boolean>(false);
   const sendMessageRef = useRef<((q: string) => Promise<void>) | null>(null);
   const voiceTranscriptRef = useRef<string>('');
   const voiceInterimRef = useRef<string>('');
@@ -412,57 +398,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const shouldTranscribeOnStopRef = useRef<boolean>(true);
   const hasFinalizedVoiceRef = useRef<boolean>(false);
   const finishWithTranscriptRef = useRef<((rawSpoken: string) => void) | null>(null);
-  const lastInputWasVoiceRef = useRef<boolean>(false);
-  const preferredVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
-
-  useEffect(() => {
-    autoSpeakRef.current = autoSpeak;
-  }, [autoSpeak]);
-
-  useEffect(() => {
-    const cache = ttsCacheRef.current;
-    return () => {
-      for (const urls of cache.values()) {
-        for (const u of urls) {
-          try {
-            URL.revokeObjectURL(u);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      cache.clear();
-    };
-  }, []);
-
-  const stopSpeaking = useCallback(() => {
-    speechTokenRef.current += 1;
-    if (ttsAbortRef.current) {
-      try {
-        ttsAbortRef.current.abort();
-      } catch {
-        // ignore
-      }
-      ttsAbortRef.current = null;
-    }
-    if (ttsAudioRef.current) {
-      try {
-        ttsAudioRef.current.pause();
-        ttsAudioRef.current.src = '';
-      } catch {
-        // ignore
-      }
-      ttsAudioRef.current = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore speech synthesis cancellation errors
-      }
-    }
-    setSpeakingId(null);
-  }, []);
 
   const cleanupAudioHardware = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -545,212 +480,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     [cleanupAudioHardware]
   );
 
-  const pickPreferredVoice = useCallback((): SpeechSynthesisVoice | null => {
-    if (preferredVoiceRef.current) return preferredVoiceRef.current;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-    const voices = window.speechSynthesis.getVoices();
-    const chosen = selectProfessionalMaleVoice(voices);
-    preferredVoiceRef.current = chosen;
-    return chosen;
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const refresh = () => {
-      preferredVoiceRef.current = null;
-      pickPreferredVoice();
-    };
-    refresh();
-    window.speechSynthesis.addEventListener?.('voiceschanged', refresh);
-    return () => {
-      window.speechSynthesis.removeEventListener?.('voiceschanged', refresh);
-    };
-  }, [pickPreferredVoice]);
-
-  const speakWithBrowserFallback = useCallback(
-    (token: number, cleaned: string) => {
-      if (token !== speechTokenRef.current) return;
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        setSpeakingId(null);
-        setVoiceNotice('Voice playback is not supported in this browser.');
-        return;
-      }
-      const chunks = chunkTextForSpeech(cleaned, 220);
-      if (chunks.length === 0) {
-        setSpeakingId(null);
-        return;
-      }
-      const voice = pickPreferredVoice();
-      const voiceNameLower = (voice?.name || '').toLowerCase();
-      const looksKnownMale =
-        /\b(male|daniel|arthur|oliver|aaron|evan|nathan|tom|alex|fred|gordon|rishi|andrew|brian|ryan|guy|christopher|eric|roger|steffan|george|mark|david)\b/.test(
-          voiceNameLower
-        );
-      const speakChunk = (idx: number) => {
-        if (token !== speechTokenRef.current) return;
-        if (idx >= chunks.length) {
-          setSpeakingId(null);
-          return;
-        }
-        try {
-          const utt = new SpeechSynthesisUtterance(chunks[idx]);
-          utt.lang = voice?.lang || 'en-US';
-          if (voice) utt.voice = voice;
-          utt.rate = 0.95;
-          utt.pitch = looksKnownMale ? 0.92 : 0.78;
-          utt.onend = () => speakChunk(idx + 1);
-          utt.onerror = () => {
-            if (token === speechTokenRef.current) setSpeakingId(null);
-          };
-          window.speechSynthesis.speak(utt);
-        } catch {
-          if (token === speechTokenRef.current) setSpeakingId(null);
-        }
-      };
-      try {
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.resume?.();
-      } catch {
-        // ignore
-      }
-      speakChunk(0);
-    },
-    [pickPreferredVoice]
-  );
-
-  const speakText = useCallback(
-    (msgId: string, rawContent: string) => {
-      const cleaned = stripMarkdownForSpeech(rawContent);
-      if (!cleaned) return;
-
-      stopSpeaking();
-      setVoiceNotice(null);
-
-      const token = speechTokenRef.current;
-      setSpeakingId(msgId);
-
-      const playAudioUrls = (urls: string[], startIdx = 0) => {
-        if (token !== speechTokenRef.current) return;
-        if (startIdx >= urls.length) {
-          ttsAudioRef.current = null;
-          setSpeakingId(null);
-          return;
-        }
-        const audio = new Audio(urls[startIdx]);
-        ttsAudioRef.current = audio;
-        audio.onended = () => playAudioUrls(urls, startIdx + 1);
-        audio.onerror = () => {
-          if (token !== speechTokenRef.current) return;
-          ttsAudioRef.current = null;
-          speakWithBrowserFallback(token, cleaned);
-        };
-        void audio.play().catch(() => {
-          if (token !== speechTokenRef.current) return;
-          ttsAudioRef.current = null;
-          speakWithBrowserFallback(token, cleaned);
-        });
-      };
-
-      const cachedUrls = ttsCacheRef.current.get(msgId);
-      if (cachedUrls && cachedUrls.length > 0) {
-        playAudioUrls(cachedUrls, 0);
-        return;
-      }
-
-      const ttsChunks = chunkTextForSpeech(cleaned, 1100);
-      if (ttsChunks.length === 0) {
-        setSpeakingId(null);
-        return;
-      }
-
-      const controller = new AbortController();
-      ttsAbortRef.current = controller;
-
-      void (async () => {
-        const urls: string[] = [];
-        let fetchFailed = false;
-        let cached = false;
-        try {
-          for (let i = 0; i < ttsChunks.length; i++) {
-            if (token !== speechTokenRef.current || controller.signal.aborted) return;
-            const resp = await fetch('/api/ai/tts', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text: ttsChunks[i] }),
-              signal: controller.signal,
-            });
-            if (!resp.ok) throw new Error(`TTS HTTP ${resp.status}`);
-            const data = await resp.json();
-            if (!data?.audioBase64) throw new Error('Missing audio payload');
-
-            const binary = atob(String(data.audioBase64));
-            const bytes = new Uint8Array(binary.length);
-            for (let b = 0; b < binary.length; b++) bytes[b] = binary.charCodeAt(b);
-            const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
-            const url = URL.createObjectURL(blob);
-            urls.push(url);
-
-            if (i === 0 && token === speechTokenRef.current) {
-              // Start playing the first chunk right away once synthesized
-              const playSequential = async () => {
-                for (let k = 0; k < ttsChunks.length; k++) {
-                  if (token !== speechTokenRef.current) return;
-                  while (k >= urls.length) {
-                    if (fetchFailed || token !== speechTokenRef.current || controller.signal.aborted) {
-                      return;
-                    }
-                    await new Promise((r) => setTimeout(r, 80));
-                  }
-                  const audio = new Audio(urls[k]);
-                  ttsAudioRef.current = audio;
-                  await new Promise<void>((resolve, reject) => {
-                    audio.onended = () => resolve();
-                    audio.onerror = () => reject(new Error('Audio playback failed'));
-                    void audio.play().catch(reject);
-                  });
-                }
-                if (token === speechTokenRef.current) {
-                  ttsAudioRef.current = null;
-                  setSpeakingId(null);
-                }
-              };
-              void playSequential().catch(() => {
-                if (token === speechTokenRef.current) {
-                  ttsAudioRef.current = null;
-                  speakWithBrowserFallback(token, cleaned);
-                }
-              });
-            }
-          }
-          if (urls.length === ttsChunks.length && token === speechTokenRef.current) {
-            ttsCacheRef.current.set(msgId, urls);
-            cached = true;
-          }
-        } catch {
-          fetchFailed = true;
-          if (!cached && (controller.signal.aborted || token !== speechTokenRef.current)) {
-            for (const u of urls) {
-              try {
-                URL.revokeObjectURL(u);
-              } catch {
-                // ignore
-              }
-            }
-            return;
-          }
-          if (urls.length === 0) {
-            speakWithBrowserFallback(token, cleaned);
-          }
-        } finally {
-          if (ttsAbortRef.current === controller) {
-            ttsAbortRef.current = null;
-          }
-        }
-      })();
-    },
-    [speakWithBrowserFallback, stopSpeaking]
-  );
-
   const finishWithTranscript = useCallback(
     (rawSpoken: string) => {
       const cleaned = rawSpoken.trim();
@@ -766,11 +495,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
       }
       if (merged && !sending) {
-        lastInputWasVoiceRef.current = true;
         void sendMessageRef.current?.(merged);
-      } else if (merged) {
-        // Remember this input originated from voice so the reply is spoken aloud automatically
-        lastInputWasVoiceRef.current = true;
       }
     },
     [sending]
@@ -844,7 +569,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     if (transcribing || sending) return;
     if (typeof window === 'undefined') return;
 
-    stopSpeaking();
     setVoiceNotice(null);
     voiceBaseInputRef.current = promptInput.trim() ? `${promptInput.trim()} ` : '';
     voiceTranscriptRef.current = '';
@@ -1109,7 +833,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     promptInput,
     sending,
     stopListening,
-    stopSpeaking,
     transcribeAudioBlob,
     transcribing,
   ]);
@@ -1139,10 +862,9 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     return () => {
       chatAbortRef.current?.abort();
       contextAbortRef.current?.abort();
-      stopSpeaking();
       stopListening(true);
     };
-  }, [stopListening, stopSpeaking]);
+  }, [stopListening]);
 
   useEffect(() => {
     if (messages.length > 0 || sending || streamingContent) {
@@ -1376,11 +1098,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         };
         setMessages((prev) => [...prev, assistantMsg]);
         setStreamingContent('');
-        const shouldSpeak = autoSpeakRef.current || lastInputWasVoiceRef.current;
-        lastInputWasVoiceRef.current = false;
-        if (shouldSpeak) {
-          speakText(assistantMsg.id, assistantMsg.content);
-        }
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
           if (accumulated.trim()) {
@@ -1415,7 +1132,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       attachedHoldDays,
       messages,
       sending,
-      speakText,
     ]
   );
 
@@ -1494,13 +1210,11 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
   const handleStop = () => {
     chatAbortRef.current?.abort();
-    stopSpeaking();
     stopListening();
   };
 
   const handleNewChat = () => {
     chatAbortRef.current?.abort();
-    stopSpeaking();
     stopListening();
     setMessages([]);
     setStreamingContent('');
@@ -1564,32 +1278,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               <ArrowUpRight className="w-3 h-3 text-[#2962FF]" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              const next = !autoSpeak;
-              setAutoSpeak(next);
-              setVoiceNotice(null);
-              if (!next) stopSpeaking();
-            }}
-            className={`px-2.5 py-1.5 border rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
-              autoSpeak
-                ? 'bg-[#2962FF]/20 border-[#2962FF]/60 text-[#F0F3FA]'
-                : 'bg-[#1E222D] hover:bg-[#2A2E39] border-[#363A45] text-[#B2B5BE]'
-            }`}
-            title={
-              autoSpeak
-                ? 'Hands-free voice mode ON (auto-send + spoken replies).'
-                : 'Turn on hands-free voice replies'
-            }
-          >
-            {autoSpeak ? (
-              <Volume2 className="w-3.5 h-3.5 text-[#2962FF]" />
-            ) : (
-              <VolumeX className="w-3.5 h-3.5 text-[#868993]" />
-            )}
-            <span>{autoSpeak ? 'Voice On' : 'Voice'}</span>
-          </button>
           <button
             type="button"
             onClick={handleNewChat}
@@ -1746,31 +1434,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                         Maqsud AI
                       </span>
                       <div className="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (speakingId === msg.id) stopSpeaking();
-                            else speakText(msg.id, msg.content);
-                          }}
-                          className={`inline-flex items-center gap-1 cursor-pointer ${
-                            speakingId === msg.id
-                              ? 'text-cyan-300'
-                              : 'text-slate-400 hover:text-cyan-300'
-                          }`}
-                          title={speakingId === msg.id ? 'Stop speaking' : 'Read reply aloud'}
-                        >
-                          {speakingId === msg.id ? (
-                            <>
-                              <Square className="w-2.5 h-2.5 fill-current" />
-                              <span>Stop</span>
-                            </>
-                          ) : (
-                            <>
-                              <Volume2 className="w-3 h-3" />
-                              <span>Speak</span>
-                            </>
-                          )}
-                        </button>
                         <button
                           type="button"
                           onClick={() => void handleCopy(msg.id, msg.content)}
