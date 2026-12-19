@@ -2037,7 +2037,7 @@ async function startServer() {
           speech_config: [
             {
               language: 'en-US',
-              voice: 'Charon',
+              voice: 'Orus',
             },
           ],
         },
@@ -2052,7 +2052,7 @@ async function startServer() {
       return res.json({
         audioBase64: audio.data,
         mimeType: audio.mime_type || 'audio/wav',
-        voice: 'Charon',
+        voice: 'Orus',
       });
     } catch (err: any) {
       const msg = err?.message ? String(err.message) : 'Failed to synthesize speech.';

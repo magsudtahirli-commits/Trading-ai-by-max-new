@@ -1276,7 +1276,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       const shouldSpeakTurn = autoSpeakRef.current || lastInputWasVoiceRef.current;
       lastInputWasVoiceRef.current = false;
 
-      // Live studio-voice queue — reads EVERYTHING the AI types using the human male voice (Charon)
+      // Live studio-voice queue — reads EVERYTHING the AI types using the professional male voice (Orus)
       const useStudioVoice = ttsConfiguredRef.current;
       const liveAbort = new AbortController();
       const liveSpeech = {
