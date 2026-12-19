@@ -42,10 +42,6 @@ import {
   fetchLiveWholeMarketMovers,
 } from './src/engine/wholeMarketFeed.ts';
 import {
-  buildLocalDeskResponse,
-  buildLocalSpokenBriefing,
-} from './src/engine/localChatResponder.ts';
-import {
   formatXplGatewayError,
   shouldRetryXplGatewayRequest,
 } from './src/engine/xplGateway.ts';
@@ -1003,12 +999,10 @@ async function startServer() {
   app.get('/api/ai/status', async (_req, res) => {
     const loadedUniverse = await ensureWholeUniverseLoaded(800).catch(() => null);
     return res.json({
-      configured: true,
-      mode: 'local_live',
-      model: 'maqsud-live-desk',
+      configured: isXplConfigured(),
+      model: getXplCandidateModels()[0],
       liveFeed: true,
       wholeMarket: true,
-      ttsConfigured: Boolean(getAudioGeminiClient()),
       universeCount: loadedUniverse?.stocks.length ?? 0,
       universeSource: loadedUniverse?.source ?? 'fallback',
     });
@@ -1059,8 +1053,6 @@ async function startServer() {
     error?: { status: number; message: string };
     sanitizedMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
     systemPrompt?: string;
-    localReply?: string;
-    localSpokenReply?: string;
     contextObject?: Record<string, unknown> | null;
     contextEvaluation?: EvaluationResult | null;
     liveFeedActive?: boolean;
@@ -1215,7 +1207,6 @@ async function startServer() {
       discoveryIntent.isDiscoveryQuery ||
       discoveryIntent.wantsMovers ||
       mentionedSymbols.length > 0 ||
-      !contextObject ||
       userMessages.some((message) => isLiveNewsOrMarketQuestion(message.content));
 
     // Decide whether to run the technical chart screener (skip on pure movers/stats/count queries so responses are instant)
@@ -1456,13 +1447,12 @@ async function startServer() {
     }
 
     let comparisonTelemetryText = '';
-    let compactPeers: any[] = [];
     if (
       comparisonResults.status === 'fulfilled' &&
       Array.isArray(comparisonResults.value) &&
       comparisonResults.value.length > 0
     ) {
-      compactPeers = comparisonResults.value
+      const compactPeers = comparisonResults.value
         .map((r) => (r.status === 'fulfilled' ? r.value : null))
         .filter((ev): ev is EvaluationResult => Boolean(ev))
         .map((ev) => ({
@@ -1500,51 +1490,11 @@ async function startServer() {
     }
 
     let fundamentalNewsText = '';
-    let localFundamentals: any = null;
-    let localTickerNews: Array<{
-      title: string;
-      publisher?: string;
-      publishedAtEt?: string;
-      ageLabel?: string;
-      sentiment?: string;
-      catalystType?: string;
-      url?: string;
-    }> = [];
     if (resolvedSymbol && companyNewsResult.status === 'fulfilled' && companyNewsResult.value) {
       const [fundamentalsSettled, tickerNewsSettled] = companyNewsResult.value;
       const fundamentals = fundamentalsSettled.status === 'fulfilled' ? fundamentalsSettled.value : null;
       const newsItems = tickerNewsSettled.status === 'fulfilled' ? tickerNewsSettled.value.items : [];
       fundamentalNewsText = buildCompactFundamentalNewsContext(resolvedSymbol, fundamentals, newsItems);
-      if (fundamentals) {
-        const metrics = Object.values(fundamentals.sections)
-          .flatMap((arr) => arr.slice(0, 3))
-          .slice(0, 8)
-          .map((m) => ({
-            label: m.label,
-            value: m.displayValue,
-            period: m.periodLabel,
-          }));
-        localFundamentals = {
-          symbol: resolvedSymbol,
-          companyName: fundamentals.companyName,
-          overallScore: fundamentals.overallScore,
-          classification: fundamentals.classification,
-          verdict: fundamentals.verdict,
-          dataCompletenessPct: fundamentals.dataCompletenessPct,
-          latestReportingPeriod: fundamentals.latestReportingPeriod,
-          metrics,
-        };
-      }
-      if (Array.isArray(newsItems) && newsItems.length > 0) {
-        localTickerNews = newsItems.slice(0, 8).map((n) => ({
-          title: n.title,
-          publisher: n.publisher,
-          publishedAtEt: n.publishedAtEt,
-          sentiment: n.sentiment,
-          catalystType: n.catalystType,
-          url: n.link,
-        }));
-      }
     }
 
     let peerFundamentalNewsText = '';
@@ -1737,44 +1687,9 @@ async function startServer() {
       liveFeedText ? `\nLive Market Pulse & Real-Time News Feed:\n${liveFeedText}` : '',
     ].filter(Boolean);
 
-    const localDeskInput = {
-      userQuestion: latestUserText,
-      etLabel: currentEt.etLabel,
-      marketSession: currentEt.marketSession,
-      contextObject,
-      comparisonPeers: compactPeers,
-      fundamentals: localFundamentals,
-      tickerNews: localTickerNews,
-      screenedSetups: wholeMarketScreenedSetups,
-      nearMissSetups,
-      screenerCoverage: shouldRunTechnicalScreener
-        ? {
-            analyzedCount: screenerAnalyzedCount,
-            candidatePoolCount: screenerPoolCount,
-            totalMatchesReturned: wholeMarketScreenedSetups.length,
-          }
-        : null,
-      shouldRunScreener: shouldRunTechnicalScreener,
-      marketPulse,
-      liveNewsFeed,
-      liveMovers,
-      marketStats,
-      queryMatches: queryResult?.items ?? matchingUniverseCandidates,
-      matchingUniverseCount: queryResult?.totalMatches ?? matchingUniverseCandidates.length,
-      wantsLiveNews: isLiveNewsOrMarketQuestion(latestUserText) || isBreakingNewsReactionPrompt(latestUserText),
-      wantsMovers: discoveryIntent.wantsMovers,
-      wantsOverview: discoveryIntent.wantsMarketStats || discoveryIntent.isDiscoveryQuery,
-      holdDaysLabel: discoveryHorizon.label,
-    };
-
-    const localReply = buildLocalDeskResponse(localDeskInput);
-    const localSpokenReply = buildLocalSpokenBriefing(localDeskInput);
-
     return {
       sanitizedMessages,
       systemPrompt: systemPromptParts.join('\n'),
-      localReply,
-      localSpokenReply,
       contextObject,
       contextEvaluation,
       liveFeedActive,
@@ -1843,46 +1758,159 @@ async function startServer() {
         return safeEnd();
       }
 
-      writeChunk({ type: 'thinking', stage: 'Synthesizing live feed & app engine...' });
+      writeChunk({ type: 'thinking', stage: 'Thinking...' });
 
-      if (prepared.localReply) {
-        writeChunk({
-          type: 'meta',
-          model: 'maqsud-live-desk',
-          spokenText: prepared.localSpokenReply || undefined,
-          contextLoaded: Boolean(prepared.contextObject),
-          liveFeedActive: Boolean(prepared.liveFeedActive),
-          liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
-          evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
-        });
-        const fullText = prepared.localReply;
-        const targetChunks = 24;
-        const approxChunkSize = Math.max(24, Math.ceil(fullText.length / targetChunks));
-        let cursor = 0;
-        while (cursor < fullText.length && !requestAbort.signal.aborted && !res.writableEnded) {
-          let end = Math.min(fullText.length, cursor + approxChunkSize);
-          if (end < fullText.length) {
-            const nextSpace = fullText.indexOf(' ', end);
-            const nextNewline = fullText.indexOf('\n', end);
-            const candidates = [nextSpace, nextNewline].filter((i) => i !== -1 && i - end <= 18);
-            if (candidates.length > 0) end = Math.min(...candidates) + 1;
+      const apiKeys = getXplApiKeyCandidates();
+      const models = getXplCandidateModels();
+      let lastErrMsg = 'Upstream AI gateway request failed.';
+
+      keyLoop: for (const apiKey of apiKeys) {
+        for (const model of models) {
+          const upstreamRes = await fetchXplChatCompletion(
+            {
+              model,
+              stream: true,
+              messages: [
+                { role: 'system', content: prepared.systemPrompt },
+                ...prepared.sanitizedMessages,
+              ],
+              max_tokens: 8192,
+              temperature: 0.5,
+            },
+            apiKey,
+            requestAbort.signal
+          );
+
+          if (!upstreamRes.ok || !upstreamRes.body) {
+            const rawText = await upstreamRes.text().catch(() => '');
+            let parsed: any = null;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {
+              parsed = null;
+            }
+            const upstreamMsg = parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`;
+            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(String(upstreamMsg)));
+            if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+              continue keyLoop;
+            }
+            const retryable =
+              upstreamRes.status === 402 ||
+              upstreamRes.status === 404 ||
+              shouldRetryXplGatewayRequest(upstreamRes.status, String(upstreamMsg));
+            if (!retryable) break keyLoop;
+            continue;
           }
-          writeChunk({ type: 'delta', content: fullText.slice(cursor, end) });
-          cursor = end;
-          if (cursor < fullText.length) {
-            await new Promise((r) => setTimeout(r, 30));
+
+          writeChunk({
+            type: 'meta',
+            model,
+            contextLoaded: Boolean(prepared.contextObject),
+            liveFeedActive: Boolean(prepared.liveFeedActive),
+            liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
+            evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
+          });
+
+          const reader = upstreamRes.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let fullContent = '';
+          let resolvedModel = model;
+
+          const processSseLine = (rawLine: string) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) return;
+            const payload = trimmed.slice(5).trim();
+            if (payload === '[DONE]') return;
+            let parsedChunk: any = null;
+            try {
+              parsedChunk = JSON.parse(payload);
+            } catch {
+              return;
+            }
+            if (parsedChunk?.model) {
+              resolvedModel = String(parsedChunk.model);
+            }
+            const choice = parsedChunk?.choices?.[0];
+            const delta = choice?.delta;
+            const textPiece =
+              typeof delta?.content === 'string' && delta.content.length > 0
+                ? delta.content
+                : typeof choice?.message?.content === 'string' && choice.message.content.length > 0
+                ? choice.message.content
+                : '';
+            if (textPiece) {
+              fullContent += textPiece;
+              writeChunk({ type: 'delta', content: textPiece });
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+              processSseLine(line);
+            }
           }
+
+          if (buffer.trim()) {
+            processSseLine(buffer);
+          }
+
+          // Fallback non-streaming retry if SSE completed with empty text
+          if (!fullContent.trim()) {
+            const fallbackRes = await fetchXplChatCompletion(
+              {
+                model,
+                messages: [
+                  { role: 'system', content: prepared.systemPrompt },
+                  ...prepared.sanitizedMessages,
+                ],
+                max_tokens: 8192,
+                temperature: 0.5,
+              },
+              apiKey,
+              requestAbort.signal
+            );
+            if (fallbackRes.ok) {
+              const fallbackJson: any = await fallbackRes.json().catch(() => null);
+              const fallbackReply = String(fallbackJson?.choices?.[0]?.message?.content || '').trim();
+              if (fallbackReply) {
+                fullContent = fallbackReply;
+                writeChunk({ type: 'delta', content: fallbackReply });
+              }
+            } else {
+              const fallbackText = await fallbackRes.text().catch(() => '');
+              let fallbackMessage = fallbackText;
+              try {
+                const parsedError = JSON.parse(fallbackText);
+                fallbackMessage = String(parsedError?.error?.message || fallbackText);
+              } catch {
+                // Keep a plain-text gateway error.
+              }
+              if (fallbackMessage) {
+                lastErrMsg = sanitizeGatewayErrorText(
+                  formatXplGatewayError(fallbackMessage)
+                );
+              }
+              if (fallbackRes.status === 401 || fallbackRes.status === 403) {
+                continue keyLoop;
+              }
+            }
+          }
+
+          if (fullContent.trim()) {
+            writeChunk({ type: 'done', model: resolvedModel, content: fullContent.trim() });
+            return safeEnd();
+          }
+          lastErrMsg = 'AI model did not return text for that prompt. Please try again.';
         }
-        writeChunk({
-          type: 'done',
-          model: 'maqsud-live-desk',
-          content: fullText,
-          spokenText: prepared.localSpokenReply || undefined,
-        });
-        return safeEnd();
       }
 
-      writeChunk({ type: 'error', error: 'No live market data available for that prompt right now.' });
+      writeChunk({ type: 'error', error: lastErrMsg });
       return safeEnd();
     } catch (err: any) {
       if (err?.name === 'AbortError') {
@@ -1921,23 +1949,76 @@ async function startServer() {
     res.on('close', onClientClose);
 
     try {
-      if (prepared.localReply) {
-        return res.json({
-          reply: prepared.localReply,
-          spokenText: prepared.localSpokenReply || undefined,
-          model: 'maqsud-live-desk',
-          contextLoaded: Boolean(prepared.contextObject),
-          liveFeedActive: Boolean(prepared.liveFeedActive),
-          liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
-          evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
-        });
+      const apiKeys = getXplApiKeyCandidates();
+      const models = getXplCandidateModels();
+      let lastStatus = 502;
+      let lastErrMsg = 'Upstream AI gateway request failed.';
+
+      keyLoop: for (const apiKey of apiKeys) {
+        for (let i = 0; i < models.length; i++) {
+          const model = models[i];
+          const upstreamRes = await fetchXplChatCompletion(
+            {
+              model,
+              messages: [
+                { role: 'system', content: prepared.systemPrompt },
+                ...prepared.sanitizedMessages,
+              ],
+              max_tokens: 8192,
+              temperature: 0.5,
+            },
+            apiKey,
+            requestAbort.signal
+          );
+
+          const rawText = await upstreamRes.text();
+          let parsed: any = null;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = null;
+          }
+
+          if (upstreamRes.ok) {
+            const reply = String(parsed?.choices?.[0]?.message?.content || '').trim();
+            if (reply) {
+              return res.json({
+                reply,
+                model: String(parsed?.model || model),
+                contextLoaded: Boolean(prepared.contextObject),
+                liveFeedActive: Boolean(prepared.liveFeedActive),
+                liveHeadlinesCount: prepared.liveHeadlinesCount ?? 0,
+                evaluation: req.body?.includeEvaluation ? prepared.contextEvaluation : undefined,
+              });
+            }
+            lastStatus = 502;
+            lastErrMsg = 'AI model did not return text for that prompt. Please try again.';
+          } else {
+            lastStatus = upstreamRes.status === 401 || upstreamRes.status === 403 ? 502 : upstreamRes.status;
+            const upstreamMsg = parsed?.error?.message || rawText || `Gateway error (${upstreamRes.status})`;
+            lastErrMsg = sanitizeGatewayErrorText(formatXplGatewayError(String(upstreamMsg)));
+            if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+              continue keyLoop;
+            }
+            const retryable =
+              upstreamRes.status === 402 ||
+              upstreamRes.status === 404 ||
+              shouldRetryXplGatewayRequest(upstreamRes.status, String(upstreamMsg));
+            if (!retryable) {
+              break keyLoop;
+            }
+          }
+        }
       }
-      return res.status(502).json({ error: 'No live market data available for that prompt right now.' });
+
+      return res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502).json({
+        error: lastErrMsg,
+      });
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        return res.status(504).json({ error: 'Response timed out. Please try again.' });
+        return res.status(504).json({ error: 'AI response timed out. Please try again.' });
       }
-      return res.status(502).json({ error: 'Failed to load live market data for your question.' });
+      return res.status(502).json({ error: 'Failed to reach AI chat service.' });
     } finally {
       clearTimeout(timeoutId);
       res.off('close', onClientClose);
@@ -2027,7 +2108,7 @@ async function startServer() {
               {
                 type: 'speech_metadata',
                 style:
-                  'A warm, confident adult male professional speaking one-to-one with a client. Use a clear, relaxed, naturally resonant voice and conversational pacing, with subtle pauses at sentence breaks. Sound thoughtful and human, not announcer-like, overly deep, or robotic.',
+                  'Calm, articulate, authoritative senior male financial desk strategist; warm deep baritone, measured executive pacing, crisp professional diction.',
               },
             ],
           },
@@ -2037,7 +2118,7 @@ async function startServer() {
           speech_config: [
             {
               language: 'en-US',
-              voice: 'Orus',
+              voice: 'Charon',
             },
           ],
         },
@@ -2052,7 +2133,7 @@ async function startServer() {
       return res.json({
         audioBase64: audio.data,
         mimeType: audio.mime_type || 'audio/wav',
-        voice: 'Orus',
+        voice: 'Charon',
       });
     } catch (err: any) {
       const msg = err?.message ? String(err.message) : 'Failed to synthesize speech.';

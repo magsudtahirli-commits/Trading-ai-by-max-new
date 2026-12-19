@@ -58,53 +58,6 @@ export function stripMarkdownForSpeech(markdown: string): string {
 }
 
 /**
- * Converts Markdown or plain trading readouts into natural, human-sounding speech
- * by removing raw table/URL clutter and expanding stiff abbreviations/symbols.
- */
-export function humanizeTextForSpeech(markdown: string): string {
-  let text = stripMarkdownForSpeech(markdown);
-  if (!text) return '';
-
-  // Remove ISO date/clock stamps like "(CLOSED · 2026-12-19 13:25:03 ET)"
-  text = text.replace(/\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s*(?:ET|EST|EDT|UTC)?\b/gi, '');
-  text = text.replace(/·/g, ', ');
-
-  // Expand common trading shorthand into plain spoken words
-  text = text
-    .replace(/\bCOMBINED_TECHNICAL_NEWS\b/g, 'combined technical and news')
-    .replace(/\bREGULAR_REGIME\b/g, 'regular technical')
-    .replace(/\bNEWS_CATALYST_OVERRIDE\b/g, 'news catalyst override')
-    .replace(/\bR\s*:\s*R\b/gi, 'risk to reward')
-    .replace(/\b(\d+(?:\.\d+)?)\s*:\s*1\b/g, '$1 to 1')
-    .replace(/\bTP\s*2\b/gi, 'second target')
-    .replace(/\bTP\s*1\b/gi, 'first target')
-    .replace(/\bTP\b/g, 'target')
-    .replace(/\bSL\b/g, 'stop loss')
-    .replace(/\bHTF\b/g, 'higher timeframe')
-    .replace(/\bRelVol\b/gi, 'relative volume')
-    .replace(/\bProj\.\s*Move\b/gi, 'projected move')
-    .replace(/\bConf\b/g, 'confidence')
-    .replace(/\b(\d+(?:\.\d+)?)x\b/gi, '$1 times')
-    .replace(/\b(\d+)d\s+hold\b/gi, '$1 day hold')
-    .replace(/\bSTRONG BUY\b/g, 'strong buy')
-    .replace(/\bSTRONG SELL\b/g, 'strong sell')
-    .replace(/\bBUY \/ BULLISH BIAS\b/g, 'bullish buy')
-    .replace(/\bSELL \/ BEARISH BIAS\b/g, 'bearish sell')
-    .replace(/\bSIDEWAYS \/ RANGE\b/g, 'sideways range')
-    .replace(/\+\s*(\d+(?:\.\d+)?%)/g, 'plus $1')
-    .replace(/-\s*(\d+(?:\.\d+)?%)/g, 'minus $1')
-    .replace(/\s+[–—-]\s+/g, ', ')
-    .replace(/\(\s*,?\s*\)/g, '')
-    .replace(/,\s*,+/g, ',')
-    .replace(/\.\s*,/g, '.')
-    .replace(/,\s*\./g, '.')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-
-  return text;
-}
-
-/**
  * Splits spoken text into sentence-aware chunks so browser speechSynthesis never
  * truncates long responses mid-sentence.
  */

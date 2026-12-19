@@ -12,8 +12,8 @@ import { safeReadJsonResponse } from '../engine/streamUtils';
 import { asOfPayload, getAsOfMs } from '../engine/timeTravel';
 import {
   chunkTextForSpeech,
-  humanizeTextForSpeech,
   selectProfessionalMaleVoice,
+  stripMarkdownForSpeech,
 } from '../engine/voiceUtils';
 import { useTimeTravel } from './TimeTravelPanel';
 import {
@@ -367,7 +367,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [listening, setListening] = useState<boolean>(false);
   const [transcribing, setTranscribing] = useState<boolean>(false);
@@ -378,7 +378,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     model: string;
     liveFeed: boolean;
     wholeMarket?: boolean;
-    ttsConfigured?: boolean;
     universeCount?: number;
   } | null>(null);
 
@@ -401,8 +400,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsCacheRef = useRef<Map<string, string[]>>(new Map());
-  const autoSpeakRef = useRef<boolean>(true);
-  const ttsConfiguredRef = useRef<boolean>(false);
+  const autoSpeakRef = useRef<boolean>(false);
   const sendMessageRef = useRef<((q: string) => Promise<void>) | null>(null);
   const voiceTranscriptRef = useRef<string>('');
   const voiceInterimRef = useRef<string>('');
@@ -420,10 +418,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
   }, [autoSpeak]);
-
-  useEffect(() => {
-    ttsConfiguredRef.current = Boolean(aiStatus?.ttsConfigured);
-  }, [aiStatus?.ttsConfigured]);
 
   useEffect(() => {
     const cache = ttsCacheRef.current;
@@ -602,9 +596,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           const utt = new SpeechSynthesisUtterance(chunks[idx]);
           utt.lang = voice?.lang || 'en-US';
           if (voice) utt.voice = voice;
-          // Keep the selected voice's natural pitch and use a measured conversational pace.
-          utt.rate = 0.97;
-          utt.pitch = looksKnownMale ? 1 : 0.96;
+          utt.rate = 0.95;
+          utt.pitch = looksKnownMale ? 0.92 : 0.78;
           utt.onend = () => speakChunk(idx + 1);
           utt.onerror = () => {
             if (token === speechTokenRef.current) setSpeakingId(null);
@@ -627,7 +620,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
   const speakText = useCallback(
     (msgId: string, rawContent: string) => {
-      const cleaned = humanizeTextForSpeech(rawContent);
+      const cleaned = stripMarkdownForSpeech(rawContent);
       if (!cleaned) return;
 
       stopSpeaking();
@@ -635,12 +628,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
       const token = speechTokenRef.current;
       setSpeakingId(msgId);
-
-      // Fallback immediately to browser speech only when server studio voice isn't configured
-      if (!ttsConfiguredRef.current) {
-        speakWithBrowserFallback(token, cleaned);
-        return;
-      }
 
       const playAudioUrls = (urls: string[], startIdx = 0) => {
         if (token !== speechTokenRef.current) return;
@@ -670,16 +657,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         return;
       }
 
-      // Split first sentence short (~180 chars) so studio male voice starts fast while rest fetches in parallel
-      const firstMatch = cleaned.match(/^.{1,200}?[.!?](?:\s+|$)/);
-      const ttsChunks = firstMatch
-        ? (() => {
-            const lead = firstMatch[0].trim();
-            const rest = cleaned.slice(firstMatch[0].length).trim();
-            return rest ? [lead, ...chunkTextForSpeech(rest, 850)] : [lead];
-          })()
-        : chunkTextForSpeech(cleaned, 850);
-
+      const ttsChunks = chunkTextForSpeech(cleaned, 1100);
       if (ttsChunks.length === 0) {
         setSpeakingId(null);
         return;
@@ -689,92 +667,78 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       ttsAbortRef.current = controller;
 
       void (async () => {
-        const urls: Array<string | null> = new Array(ttsChunks.length).fill(null);
+        const urls: string[] = [];
         let fetchFailed = false;
         let cached = false;
-
-        const fetchChunk = async (idx: number): Promise<string | null> => {
-          if (token !== speechTokenRef.current || controller.signal.aborted) return null;
-          const resp = await fetch('/api/ai/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: ttsChunks[idx] }),
-            signal: controller.signal,
-          });
-          if (!resp.ok) throw new Error(`TTS HTTP ${resp.status}`);
-          const data = await resp.json();
-          if (!data?.audioBase64) throw new Error('Missing audio payload');
-          const binary = atob(String(data.audioBase64));
-          const bytes = new Uint8Array(binary.length);
-          for (let b = 0; b < binary.length; b++) bytes[b] = binary.charCodeAt(b);
-          const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
-          const url = URL.createObjectURL(blob);
-          urls[idx] = url;
-          return url;
-        };
-
         try {
-          // Kick off chunk 0 right away and prefetch up to 1 chunk ahead in parallel
-          let activePrefetch = fetchChunk(0);
-          const firstUrl = await activePrefetch;
-          if (!firstUrl || token !== speechTokenRef.current || controller.signal.aborted) return;
+          for (let i = 0; i < ttsChunks.length; i++) {
+            if (token !== speechTokenRef.current || controller.signal.aborted) return;
+            const resp = await fetch('/api/ai/tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text: ttsChunks[i] }),
+              signal: controller.signal,
+            });
+            if (!resp.ok) throw new Error(`TTS HTTP ${resp.status}`);
+            const data = await resp.json();
+            if (!data?.audioBase64) throw new Error('Missing audio payload');
 
-          const playLoop = async () => {
-            for (let k = 0; k < ttsChunks.length; k++) {
-              if (token !== speechTokenRef.current) return;
-              while (!urls[k]) {
-                if (fetchFailed || token !== speechTokenRef.current || controller.signal.aborted) {
-                  return;
+            const binary = atob(String(data.audioBase64));
+            const bytes = new Uint8Array(binary.length);
+            for (let b = 0; b < binary.length; b++) bytes[b] = binary.charCodeAt(b);
+            const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
+            const url = URL.createObjectURL(blob);
+            urls.push(url);
+
+            if (i === 0 && token === speechTokenRef.current) {
+              // Start playing the first chunk right away once synthesized
+              const playSequential = async () => {
+                for (let k = 0; k < ttsChunks.length; k++) {
+                  if (token !== speechTokenRef.current) return;
+                  while (k >= urls.length) {
+                    if (fetchFailed || token !== speechTokenRef.current || controller.signal.aborted) {
+                      return;
+                    }
+                    await new Promise((r) => setTimeout(r, 80));
+                  }
+                  const audio = new Audio(urls[k]);
+                  ttsAudioRef.current = audio;
+                  await new Promise<void>((resolve, reject) => {
+                    audio.onended = () => resolve();
+                    audio.onerror = () => reject(new Error('Audio playback failed'));
+                    void audio.play().catch(reject);
+                  });
                 }
-                await new Promise((r) => setTimeout(r, 60));
-              }
-              const audio = new Audio(urls[k] as string);
-              ttsAudioRef.current = audio;
-              await new Promise<void>((resolve, reject) => {
-                audio.onended = () => resolve();
-                audio.onerror = () => reject(new Error('Audio playback failed'));
-                void audio.play().catch(reject);
+                if (token === speechTokenRef.current) {
+                  ttsAudioRef.current = null;
+                  setSpeakingId(null);
+                }
+              };
+              void playSequential().catch(() => {
+                if (token === speechTokenRef.current) {
+                  ttsAudioRef.current = null;
+                  speakWithBrowserFallback(token, cleaned);
+                }
               });
             }
-            if (token === speechTokenRef.current) {
-              ttsAudioRef.current = null;
-              setSpeakingId(null);
-            }
-          };
-
-          const playPromise = playLoop().catch(() => {
-            if (token === speechTokenRef.current) {
-              ttsAudioRef.current = null;
-              speakWithBrowserFallback(token, cleaned);
-            }
-          });
-
-          // Fetch remaining chunks sequentially ahead of playback
-          for (let i = 1; i < ttsChunks.length; i++) {
-            if (token !== speechTokenRef.current || controller.signal.aborted) return;
-            await fetchChunk(i);
           }
-
-          if (token === speechTokenRef.current && urls.every(Boolean)) {
-            ttsCacheRef.current.set(msgId, urls as string[]);
+          if (urls.length === ttsChunks.length && token === speechTokenRef.current) {
+            ttsCacheRef.current.set(msgId, urls);
             cached = true;
           }
-          await playPromise;
         } catch {
           fetchFailed = true;
           if (!cached && (controller.signal.aborted || token !== speechTokenRef.current)) {
             for (const u of urls) {
-              if (u) {
-                try {
-                  URL.revokeObjectURL(u);
-                } catch {
-                  // ignore
-                }
+              try {
+                URL.revokeObjectURL(u);
+              } catch {
+                // ignore
               }
             }
             return;
           }
-          if (!urls[0]) {
+          if (urls.length === 0) {
             speakWithBrowserFallback(token, cleaned);
           }
         } finally {
@@ -1158,10 +1122,9 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         if (!cancelled && data && typeof data.configured === 'boolean') {
           setAiStatus({
             configured: data.configured,
-            model: String(data.model || 'maqsud-live-desk'),
+            model: String(data.model || 'gemma-4-31b-it'),
             liveFeed: Boolean(data.liveFeed),
             wholeMarket: Boolean(data.wholeMarket),
-            ttsConfigured: Boolean(data.ttsConfigured),
             universeCount: typeof data.universeCount === 'number' ? data.universeCount : undefined,
           });
         }
@@ -1271,257 +1234,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       chatAbortRef.current = controller;
 
       let accumulated = '';
-      let activeModel = aiStatus?.model || 'maqsud-live-desk';
-      const streamingMsgId = `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const shouldSpeakTurn = autoSpeakRef.current || lastInputWasVoiceRef.current;
-      lastInputWasVoiceRef.current = false;
-
-      // Live studio-voice queue — reads EVERYTHING the AI types using the professional male voice (Orus)
-      const useStudioVoice = ttsConfiguredRef.current;
-      const liveAbort = new AbortController();
-      const liveSpeech = {
-        active: shouldSpeakTurn,
-        useStudio: useStudioVoice,
-        token: 0,
-        cursor: 0,
-        pendingBuffer: '',
-        chunkCount: 0,
-        textQueue: [] as string[],
-        audioQueue: [] as Array<{ text: string; urlPromise: Promise<string | null> }>,
-        inFlightUrls: [] as string[],
-        playing: false,
-        ended: false,
-        started: false,
-        fallbackTriggered: false,
-      };
-
-      const initLiveSpeech = () => {
-        if (!liveSpeech.active) return;
-        stopSpeaking();
-        liveSpeech.token = speechTokenRef.current;
-        if (liveSpeech.useStudio) {
-          ttsAbortRef.current = liveAbort;
-        }
-        setVoiceNotice(null);
-        setSpeakingId(streamingMsgId);
-        if (!liveSpeech.useStudio) {
-          try {
-            window.speechSynthesis.resume?.();
-          } catch {
-            // ignore
-          }
-        }
-      };
-
-      const fetchStudioChunkUrl = async (text: string): Promise<string | null> => {
-        if (liveSpeech.token !== speechTokenRef.current || liveAbort.signal.aborted) return null;
-        try {
-          const resp = await fetch('/api/ai/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text }),
-            signal: liveAbort.signal,
-          });
-          if (!resp.ok) throw new Error(`TTS HTTP ${resp.status}`);
-          const data = await resp.json();
-          if (!data?.audioBase64) throw new Error('Missing audio payload');
-          const binary = atob(String(data.audioBase64));
-          const bytes = new Uint8Array(binary.length);
-          for (let b = 0; b < binary.length; b++) bytes[b] = binary.charCodeAt(b);
-          const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
-          const url = URL.createObjectURL(blob);
-          if (liveSpeech.token !== speechTokenRef.current || liveAbort.signal.aborted) {
-            URL.revokeObjectURL(url);
-            return null;
-          }
-          liveSpeech.inFlightUrls.push(url);
-          return url;
-        } catch {
-          return null;
-        }
-      };
-
-      const pumpLiveSpeech = () => {
-        if (!liveSpeech.active || liveSpeech.token !== speechTokenRef.current) return;
-        if (liveSpeech.playing) return;
-
-        if (liveSpeech.useStudio && !liveSpeech.fallbackTriggered) {
-          const item = liveSpeech.audioQueue.shift();
-          if (!item) {
-            if (liveSpeech.ended && liveSpeech.token === speechTokenRef.current) {
-              if (liveSpeech.inFlightUrls.length > 0) {
-                ttsCacheRef.current.set(streamingMsgId, [...liveSpeech.inFlightUrls]);
-              }
-              if (ttsAbortRef.current === liveAbort) ttsAbortRef.current = null;
-              ttsAudioRef.current = null;
-              setSpeakingId(null);
-            }
-            return;
-          }
-          liveSpeech.playing = true;
-          void item.urlPromise.then((url) => {
-            if (liveSpeech.token !== speechTokenRef.current || liveAbort.signal.aborted) {
-              liveSpeech.playing = false;
-              return;
-            }
-            if (!url) {
-              // Graceful fallback to browser speech only for failed studio chunks
-              liveSpeech.playing = false;
-              liveSpeech.textQueue.unshift(item.text);
-              liveSpeech.fallbackTriggered = true;
-              pumpLiveSpeech();
-              return;
-            }
-            const audio = new Audio(url);
-            ttsAudioRef.current = audio;
-            audio.onended = () => {
-              liveSpeech.playing = false;
-              pumpLiveSpeech();
-            };
-            audio.onerror = () => {
-              liveSpeech.playing = false;
-              pumpLiveSpeech();
-            };
-            void audio.play().catch(() => {
-              liveSpeech.playing = false;
-              liveSpeech.textQueue.unshift(item.text);
-              liveSpeech.fallbackTriggered = true;
-              pumpLiveSpeech();
-            });
-          });
-          return;
-        }
-
-        const next = liveSpeech.textQueue.shift();
-        if (!next) {
-          if (liveSpeech.ended && liveSpeech.token === speechTokenRef.current) {
-            setSpeakingId(null);
-          }
-          return;
-        }
-        const voice = pickPreferredVoice();
-        const voiceNameLower = (voice?.name || '').toLowerCase();
-        const looksKnownMale =
-          /\b(male|daniel|arthur|oliver|aaron|evan|nathan|tom|alex|fred|gordon|rishi|andrew|brian|ryan|guy|christopher|eric|roger|steffan|george|mark|david)\b/.test(
-            voiceNameLower
-          );
-        liveSpeech.playing = true;
-        try {
-          if (window.speechSynthesis.paused) {
-            window.speechSynthesis.resume?.();
-          }
-          const utt = new SpeechSynthesisUtterance(next);
-          utt.lang = voice?.lang || 'en-US';
-          if (voice) utt.voice = voice;
-          utt.rate = 0.97;
-          utt.pitch = looksKnownMale ? 1 : 0.96;
-          utt.onend = () => {
-            liveSpeech.playing = false;
-            pumpLiveSpeech();
-          };
-          utt.onerror = () => {
-            liveSpeech.playing = false;
-            if (liveSpeech.token === speechTokenRef.current) pumpLiveSpeech();
-          };
-          window.speechSynthesis.speak(utt);
-        } catch {
-          liveSpeech.playing = false;
-          if (liveSpeech.token === speechTokenRef.current) setSpeakingId(null);
-        }
-      };
-
-      const pushStudioSegment = (text: string) => {
-        const clean = text.trim();
-        if (!clean || liveSpeech.token !== speechTokenRef.current) return;
-        const parts = chunkTextForSpeech(clean, 850);
-        for (const part of parts) {
-          if (!part.trim()) continue;
-          liveSpeech.chunkCount += 1;
-          const urlPromise = fetchStudioChunkUrl(part.trim());
-          liveSpeech.audioQueue.push({ text: part.trim(), urlPromise });
-        }
-        pumpLiveSpeech();
-      };
-
-      const enqueueRawSegment = (rawSegment: string, isFinalFlush = false) => {
-        if (!liveSpeech.active || liveSpeech.token !== speechTokenRef.current) return;
-        const cleaned = humanizeTextForSpeech(rawSegment);
-        if (!cleaned) return;
-
-        if (liveSpeech.useStudio && !liveSpeech.fallbackTriggered) {
-          liveSpeech.pendingBuffer = liveSpeech.pendingBuffer
-            ? `${liveSpeech.pendingBuffer} ${cleaned}`
-            : cleaned;
-          // Send first short chunk immediately (~180 chars or first sentence) so studio human voice kicks in fast,
-          // then batch subsequent chunks (~650 chars) for seamless continuous natural flow across the entire reply!
-          const threshold = liveSpeech.chunkCount === 0 ? 120 : 620;
-          if (isFinalFlush || liveSpeech.pendingBuffer.length >= threshold) {
-            const batch = liveSpeech.pendingBuffer;
-            liveSpeech.pendingBuffer = '';
-            pushStudioSegment(batch);
-          }
-          return;
-        }
-
-        const chunks = chunkTextForSpeech(cleaned, 180);
-        for (const chunk of chunks) {
-          if (chunk.trim()) liveSpeech.textQueue.push(chunk.trim());
-        }
-        pumpLiveSpeech();
-      };
-
-      const flushLiveSpeech = (flushAll: boolean) => {
-        if (!liveSpeech.active) return;
-        if (!liveSpeech.started && accumulated.trim().length > 0) {
-          liveSpeech.started = true;
-          initLiveSpeech();
-        }
-        if (!liveSpeech.started) return;
-
-        while (true) {
-          const remaining = accumulated.slice(liveSpeech.cursor);
-          if (!remaining) break;
-
-          const nlIdx = remaining.indexOf('\n');
-          if (nlIdx !== -1) {
-            const line = remaining.slice(0, nlIdx);
-            liveSpeech.cursor += nlIdx + 1;
-            if (line.trim()) enqueueRawSegment(line, false);
-            continue;
-          }
-
-          if (!flushAll && !remaining.trimStart().startsWith('|')) {
-            const sentMatch = remaining.match(/^([\s\S]*?[.!?])\s+/);
-            if (sentMatch && sentMatch[1].trim().length >= 8 && !sentMatch[1].includes('http')) {
-              const cutLen = sentMatch[0].length;
-              liveSpeech.cursor += cutLen;
-              enqueueRawSegment(sentMatch[1], false);
-              continue;
-            }
-          }
-
-          if (flushAll) {
-            liveSpeech.cursor = accumulated.length;
-            if (remaining.trim()) enqueueRawSegment(remaining, true);
-          }
-          break;
-        }
-
-        if (flushAll && liveSpeech.useStudio && liveSpeech.pendingBuffer.trim()) {
-          const leftover = liveSpeech.pendingBuffer;
-          liveSpeech.pendingBuffer = '';
-          pushStudioSegment(leftover);
-        }
-      };
-
-      if (liveSpeech.active && !liveSpeech.useStudio && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.resume?.();
-        } catch {
-          // ignore
-        }
-      }
+      let activeModel = aiStatus?.model || 'gemma-4-31b-it';
 
       const payloadBody = JSON.stringify({
         symbol: targetEval?.symbol,
@@ -1556,8 +1269,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
           const handleEvent = (event: any) => {
             if (!event || typeof event !== 'object') return;
-            if (event.type === 'meta') {
-              if (event.model) activeModel = String(event.model);
+            if (event.type === 'meta' && event.model) {
+              activeModel = String(event.model);
             } else if (event.type === 'thinking') {
               if (!accumulated) {
                 setThinkingPhase(true);
@@ -1569,7 +1282,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               accumulated += event.content;
               setThinkingPhase(false);
               setStreamingContent(accumulated);
-              flushLiveSpeech(false);
             } else if (event.type === 'done') {
               if (event.model) activeModel = String(event.model);
               if (typeof event.content === 'string' && event.content.trim()) {
@@ -1579,6 +1291,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             } else if (event.type === 'error') {
               streamErrorMsg = String(event.error || 'AI request failed.');
             } else if (typeof event.reply === 'string' && event.reply.trim()) {
+              // Handle plain JSON response if proxy converted stream
               accumulated = event.reply.trim();
               if (event.model) activeModel = String(event.model);
               streamDone = true;
@@ -1633,7 +1346,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           });
           const fallbackData = await safeReadJsonResponse<{
             reply?: string;
-            spokenText?: string;
             model?: string;
             error?: string;
           }>(fallbackRes).catch(() => null);
@@ -1656,7 +1368,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         }
 
         const assistantMsg: AiChatMessage = {
-          id: streamingMsgId,
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           role: 'assistant',
           content: accumulated.trim(),
           model: activeModel,
@@ -1664,10 +1376,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         };
         setMessages((prev) => [...prev, assistantMsg]);
         setStreamingContent('');
-        if (liveSpeech.active) {
-          flushLiveSpeech(true);
-          liveSpeech.ended = true;
-          pumpLiveSpeech();
+        const shouldSpeak = autoSpeakRef.current || lastInputWasVoiceRef.current;
+        lastInputWasVoiceRef.current = false;
+        if (shouldSpeak) {
+          speakText(assistantMsg.id, assistantMsg.content);
         }
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
@@ -1702,9 +1414,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       attachedEvaluation,
       attachedHoldDays,
       messages,
-      pickPreferredVoice,
       sending,
-      stopSpeaking,
+      speakText,
     ]
   );
 
@@ -1826,12 +1537,16 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             <h2 className="text-[13px] font-semibold text-[#F0F3FA] tracking-tight whitespace-nowrap">
               Maqsud AI
             </h2>
-            {aiStatus?.liveFeed ? (
+            {aiStatus && !aiStatus.configured ? (
+              <span className="text-[11px] text-[#F59E0B] whitespace-nowrap">
+                · API key missing
+              </span>
+            ) : aiStatus?.configured && aiStatus.liveFeed ? (
               <span className="text-[11px] text-[#868993] hidden sm:inline whitespace-nowrap">
                 ·{' '}
                 {aiStatus.universeCount && aiStatus.universeCount > 1000
                   ? `${Math.floor(aiStatus.universeCount / 1000)}k+ US stocks & live news`
-                  : 'Live public data & app engine'}
+                  : 'Whole market & live news'}
               </span>
             ) : null}
           </div>

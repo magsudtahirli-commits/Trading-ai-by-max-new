@@ -750,7 +750,6 @@ export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  spokenText?: string;
   model?: string;
   timestamp: number;
 }

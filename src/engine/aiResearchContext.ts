@@ -418,11 +418,7 @@ export function isWholeMarketDiscoveryQuery(text: string): boolean {
     ) ||
     /\b(?:high[- ]?upside|big[- ]?move|fast[- ]?moving|breakout)\s+(?:stocks?|setups?|tickers?|picks?|candidates?|plays?)\b/i.test(
       text
-    ) ||
-    (/\b(?:strong\s*buy|strong\s*sell|buy|sell|bullish|bearish)\b/i.test(text) &&
-      /\b\d+(?:\.\d+)?\s*%|\b(?:min(?:imum)?\s*gain|same\s*day|intraday|day\s*trade|swing\s*trade)\b/i.test(
-        text
-      ))
+    )
   ) {
     return true;
   }
