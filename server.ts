@@ -80,6 +80,9 @@ function isGeminiConfigured(): boolean {
   return Boolean(key && key !== 'MY_GEMINI_API_KEY');
 }
 
+let cachedAudioAiKey = '';
+let cachedAudioAi: GoogleGenAI | null = null;
+
 function getGeminiClient(): GoogleGenAI | null {
   if (!isGeminiConfigured()) return null;
   const key = process.env.GEMINI_API_KEY!.trim();
@@ -92,6 +95,28 @@ function getGeminiClient(): GoogleGenAI | null {
     },
   });
 }
+
+function getAudioGeminiClient(): GoogleGenAI | null {
+  if (!isGeminiConfigured()) return null;
+  const key = process.env.GEMINI_API_KEY!.trim();
+  if (cachedAudioAi && cachedAudioAiKey === key) return cachedAudioAi;
+  cachedAudioAiKey = key;
+  cachedAudioAi = new GoogleGenAI({
+    apiKey: key,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  return cachedAudioAi;
+}
+
+const STUDIO_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+const STUDIO_TTS_VOICE = 'Charon';
+const STUDIO_TTS_STYLE =
+  'Warm, confident, authoritative adult male financial strategist speaking clearly and naturally to a client. Smooth baritone tone, crisp diction, relaxed conversational cadence, never robotic or rushed.';
 
 const XPL_CHAT_COMPLETIONS_URL = 'https://api.experientiallabs.ai/v1/chat/completions';
 const XPL_DEFAULT_MODELS = [
@@ -977,8 +1002,12 @@ async function startServer() {
   // API Route: Experiential AI Chat status, whole-market coverage, live news/market feed, streaming & non-streaming chat
   app.get('/api/ai/status', async (_req, res) => {
     const loadedUniverse = await ensureWholeUniverseLoaded(800).catch(() => null);
+    const geminiReady = isGeminiConfigured();
     return res.json({
       configured: isXplConfigured(),
+      ttsConfigured: geminiReady,
+      transcribeConfigured: geminiReady,
+      ttsVoice: STUDIO_TTS_VOICE,
       model: getXplCandidateModels()[0],
       liveFeed: true,
       wholeMarket: true,
@@ -2004,11 +2033,11 @@ async function startServer() {
     }
   });
 
-  // API Route: Transcribe recorded microphone audio via Gemini for rock-solid voice listening
+  // API Route: Transcribe recorded microphone audio via gemini-3.5-transcribe (v1beta Interactions API)
   app.post('/api/ai/transcribe', async (req, res) => {
     try {
-      const ai = getGeminiClient();
-      if (!ai) {
+      const audioAi = getAudioGeminiClient();
+      if (!audioAi) {
         return res.status(503).json({
           error: 'Speech transcription service is not configured.',
         });
@@ -2031,34 +2060,191 @@ async function startServer() {
         'Domain context: US stock market trading, technical analysis, and financial news. Common terms and tickers include AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, PLTR, CRWV, IONQ, SPY, QQQ, RSI, MACD, EMA, SMA, VWAP, ATR, ADX, P/E, EPS, Fibonacci, Strong Buy, Strong Sell, screener, analyzer, stop loss, take profit, projected gain, min gain, hold days, market cap, earnings.' +
         (rawHint ? ` Currently open stock context: ${rawHint}.` : '');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: [
+      const interaction: any = await audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
           {
-            role: 'user',
-            parts: [
-              {
-                text:
-                  `Transcribe the exact spoken words from this audio clip accurately. Pay special attention to stock ticker symbols (format spelled-out tickers in uppercase like NVDA, AAPL, CRWV, QQQ) and numbers/percentages (e.g. 25%, 14 days). ${domainHint} Return ONLY the plain transcript text with no quotes, no commentary, no timestamps, and no preamble. If no intelligible speech is present, return an empty string.`,
-              },
-              {
-                inlineData: {
-                  mimeType: safeMime,
-                  data: rawAudio,
-                },
-              },
-            ],
+            type: 'audio',
+            data: rawAudio,
+            mime_type: safeMime,
+          },
+          {
+            type: 'text',
+            text:
+              `Transcribe the exact spoken words from this audio clip accurately. Pay special attention to stock ticker symbols (format spelled-out tickers in uppercase like NVDA, AAPL, CRWV, QQQ) and numbers/percentages (e.g. 25%, 14 days). ${domainHint} Return ONLY the plain transcript text with no quotes, no commentary, no timestamps, and no preamble. If no intelligible speech is present, return an empty string.`,
           },
         ],
+        store: false,
       });
 
-      const transcript = (response.text || '')
+      const transcript = String(interaction?.output_text || '')
         .trim()
         .replace(/^["'`]+|["'`]+$/g, '')
         .trim();
       return res.json({ text: transcript });
     } catch (err: any) {
       const msg = err?.message ? String(err.message) : 'Failed to transcribe audio.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  // API Route: Streaming studio male voice TTS (raw headerless L16 PCM, 24kHz mono 16-bit LE)
+  app.post('/api/ai/tts/stream', async (req, res) => {
+    const audioAi = getAudioGeminiClient();
+    if (!audioAi) {
+      return res.status(503).json({ error: 'Voice synthesis service is not configured.' });
+    }
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!rawText) {
+      return res.status(400).json({ error: 'No text provided for speech synthesis.' });
+    }
+    const clippedText = rawText.slice(0, 4000);
+    const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
+    const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
+    const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
+
+    let clientClosed = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    };
+    res.on('close', onClose);
+
+    let headersSent = false;
+    let bytesSent = 0;
+
+    try {
+      const stream: any = await audioAi.interactions.create({
+        model: STUDIO_TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text: clippedText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: STUDIO_TTS_STYLE,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice,
+            },
+          ],
+        },
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (clientClosed) break;
+        const evType = event?.event_type || event?.type;
+        if (evType === 'step.delta' && event?.delta?.type === 'audio' && event?.delta?.data) {
+          const pcmChunk = Buffer.from(event.delta.data, 'base64');
+          if (!pcmChunk.length) continue;
+          if (!headersSent) {
+            headersSent = true;
+            const sr = Number(event?.delta?.sample_rate) || 24000;
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('X-Audio-Sample-Rate', String(sr));
+            res.setHeader('X-Audio-Voice', voice);
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.setHeader('X-Accel-Buffering', 'no');
+            res.flushHeaders?.();
+          }
+          bytesSent += pcmChunk.length;
+          if (!res.write(pcmChunk)) {
+            await new Promise<void>((resolve) => {
+              const done = () => resolve();
+              res.once('drain', done);
+              res.once('close', done);
+            });
+          }
+        }
+      }
+
+      if (!clientClosed) {
+        if (!headersSent || bytesSent === 0) {
+          return res.status(502).json({ error: 'Voice synthesis returned no audio.' });
+        }
+        res.end();
+      }
+    } catch (err: any) {
+      if (!clientClosed) {
+        const msg = err?.message ? String(err.message) : 'Failed to stream speech audio.';
+        if (!headersSent) {
+          return res.status(502).json({ error: msg });
+        }
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  // API Route: Unary studio male voice TTS fallback (returns complete audio/wav with RIFF header)
+  app.post('/api/ai/tts', async (req, res) => {
+    try {
+      const audioAi = getAudioGeminiClient();
+      if (!audioAi) {
+        return res.status(503).json({ error: 'Voice synthesis service is not configured.' });
+      }
+      const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!rawText) {
+        return res.status(400).json({ error: 'No text provided for speech synthesis.' });
+      }
+      const clippedText = rawText.slice(0, 4000);
+      const requestedVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
+      const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
+      const voice = allowedVoices.has(requestedVoice) ? requestedVoice : STUDIO_TTS_VOICE;
+
+      const interaction: any = await audioAi.interactions.create({
+        model: STUDIO_TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text: clippedText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: STUDIO_TTS_STYLE,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction?.output_audio;
+      if (!audio?.data) {
+        return res.status(502).json({ error: 'Voice synthesis returned no audio.' });
+      }
+      return res.json({
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+        voice,
+      });
+    } catch (err: any) {
+      const msg = err?.message ? String(err.message) : 'Failed to synthesize speech audio.';
       return res.status(502).json({ error: msg });
     }
   });

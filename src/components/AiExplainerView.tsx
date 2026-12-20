@@ -23,6 +23,8 @@ import {
   Send,
   Sparkles,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 
@@ -335,6 +337,155 @@ const MarkdownContent: React.FC<{ content: string }> = ({ content }) => {
   return <div className="text-[13px] space-y-1">{blocks}</div>;
 };
 
+// Browser-native speech keeps playback local and avoids a second network request.
+// Prefer recognizable English male voices when the operating system provides one.
+const chooseProfessionalMaleVoice = (voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null => {
+  const english = voices.filter((voice) => /^en(-|_)/i.test(voice.lang));
+  const candidates = english.length ? english : voices;
+  const preferred = /\b(david|guy|mark|james|daniel|andrew|brian|christopher|eric|george|ryan|tom|alex|aaron|male)\b/i;
+  return (
+    candidates.find((voice) => preferred.test(voice.name) && /natural|neural|online/i.test(voice.name)) ||
+    candidates.find((voice) => preferred.test(voice.name)) ||
+    candidates.find((voice) => /google us english|microsoft.*(david|guy|mark)|english.*(united states|us)/i.test(voice.name)) ||
+    candidates.find((voice) => voice.default) ||
+    candidates[0] ||
+    null
+  );
+};
+
+const cleanSpeechText = (text: string): string => text
+  .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
+  .replace(/`([^`]+)`/g, '$1')
+  .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1')
+  .replace(/https?:\/\/\S+/gi, ' ')
+  .replace(/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/gm, ' ')
+  .replace(/^#{1,6}\s*/gm, '')
+  .replace(/^\s*[-*+•]\s+/gm, '')
+  .replace(/^\s*\d+\.\s+/gm, '')
+  .replace(/\bR\s*:\s*R\b/gi, 'risk to reward')
+  .replace(/\bTP2\b/gi, 'second target')
+  .replace(/\bTP1\b/gi, 'first target')
+  .replace(/\bTP\b/g, 'target')
+  .replace(/\bSL\b/g, 'stop loss')
+  .replace(/\bRelVol\b/gi, 'relative volume')
+  .replace(/(\d+(?:\.\d+)?)\s*:\s*1\b/g, '$1 to 1')
+  .replace(/(\d+(?:\.\d+)?)\s*x\b/gi, '$1 times')
+  .replace(/±\s*(\d+(?:\.\d+)?)\s*%/g, 'plus or minus $1 percent')
+  .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+  .replace(/[>*_~|]+/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+const extractReadySpeechSegments = (
+  fullText: string,
+  consumedLength: number,
+  isFinal: boolean,
+  isFirstSegment: boolean
+): { segments: string[]; nextConsumed: number } => {
+  const remaining = fullText.slice(consumedLength);
+  if (!remaining) return { segments: [], nextConsumed: consumedLength };
+
+  if (isFinal) {
+    const cleaned = cleanSpeechText(remaining);
+    return {
+      segments: cleaned ? [cleaned] : [],
+      nextConsumed: fullText.length,
+    };
+  }
+
+  const segments: string[] = [];
+  let cursor = 0;
+
+  while (cursor < remaining.length) {
+    const slice = remaining.slice(cursor);
+    const first = isFirstSegment && segments.length === 0;
+    const minChars = first ? 16 : 160;
+    const targetMax = first ? 260 : 520;
+
+    if (slice.length < minChars) break;
+
+    let cut = -1;
+
+    // Prefer paragraph/line break or completed sentence boundary
+    const searchLimit = Math.min(slice.length, targetMax);
+    const candidateWindow = slice.slice(0, searchLimit);
+
+    if (first) {
+      // Trigger the very first spoken audio on the earliest line, sentence, or long clause
+      const nlIdx = candidateWindow.indexOf('\n');
+      if (nlIdx >= 12) {
+        cut = nlIdx + 1;
+      } else {
+        const sentenceMatch = /[.!?]["')]?\s+/.exec(candidateWindow);
+        if (sentenceMatch && sentenceMatch.index + sentenceMatch[0].length >= 16) {
+          cut = sentenceMatch.index + sentenceMatch[0].length;
+        } else if (slice.length >= 42) {
+          const clauseMatch = /[,;:]\s+/.exec(candidateWindow.slice(24));
+          if (clauseMatch) {
+            cut = 24 + clauseMatch.index + clauseMatch[0].length;
+          }
+        }
+      }
+    } else {
+      // After speech has started, batch complete lines/sentences for smooth, gap-free continuity
+      const lastParagraph = candidateWindow.lastIndexOf('\n\n');
+      if (lastParagraph >= 80) {
+        cut = lastParagraph + 2;
+      } else {
+        const sentenceRegex = /[.!?]["')]?(?:\s+|\n+)/g;
+        let lastSentenceEnd = -1;
+        let m: RegExpExecArray | null;
+        while ((m = sentenceRegex.exec(candidateWindow)) !== null) {
+          lastSentenceEnd = m.index + m[0].length;
+        }
+        if (lastSentenceEnd >= 120) {
+          cut = lastSentenceEnd;
+        } else {
+          const lastNl = candidateWindow.lastIndexOf('\n');
+          if (lastNl >= 120) {
+            cut = lastNl + 1;
+          }
+        }
+      }
+    }
+
+    // Hard wrap very long unbroken text so speech never stalls waiting for punctuation
+    if (cut === -1 && slice.length >= targetMax) {
+      const spaceIdx = candidateWindow.lastIndexOf(' ');
+      cut = spaceIdx >= minChars ? spaceIdx + 1 : targetMax;
+    }
+
+    if (cut === -1) break;
+
+    const rawPart = slice.slice(0, cut);
+    cursor += cut;
+    const cleaned = cleanSpeechText(rawPart);
+    if (cleaned) {
+      segments.push(cleaned);
+    }
+  }
+
+  return {
+    segments,
+    nextConsumed: consumedLength + cursor,
+  };
+};
+
+// Reuse a granted MediaStream across voice turns and view remounts so browsers do not re-prompt.
+let persistentMicStream: MediaStream | null = null;
+
+const getReusableMicStream = (): MediaStream | null => {
+  if (!persistentMicStream) return null;
+  const liveTracks = persistentMicStream
+    .getAudioTracks()
+    .filter((track) => track.readyState === 'live');
+  if (liveTracks.length === 0) {
+    persistentMicStream = null;
+    return null;
+  }
+  return persistentMicStream;
+};
+
 export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   initialSymbol,
   initialHoldDays,
@@ -360,12 +511,15 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [listening, setListening] = useState<boolean>(false);
   const [transcribing, setTranscribing] = useState<boolean>(false);
   const [micLevel, setMicLevel] = useState<number>(0);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [aiStatus, setAiStatus] = useState<{
     configured: boolean;
+    ttsConfigured?: boolean;
+    ttsVoice?: string;
     model: string;
     liveFeed: boolean;
     wholeMarket?: boolean;
@@ -377,21 +531,37 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const activeAsOfTz = timeTravel.timezone;
 
   const chatAbortRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef<boolean>(false);
+  const ttsConfiguredRef = useRef<boolean>(true);
+  const ttsAudioCtxRef = useRef<AudioContext | null>(null);
+  const ttsQueueRef = useRef<Array<{ text: string; sessionId: number }>>([]);
+  const ttsPumpRunningRef = useRef<boolean>(false);
+  const ttsSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsSessionIdRef = useRef<number>(0);
+  const ttsNextPlayTimeRef = useRef<number>(0);
+  const ttsActiveMessageIdRef = useRef<string | null>(null);
+  const speechVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+  const speechUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const contextAbortRef = useRef<AbortController | null>(null);
   const lastLaunchNonceRef = useRef<number>(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const recognitionRef = useRef<any>(null);
+  const recRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recRestartCountRef = useRef<number>(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number | null>(null);
+  const isMeterActiveRef = useRef<boolean>(false);
   const audioChunksRef = useRef<Blob[]>([]);
-  const sendMessageRef = useRef<((q: string) => Promise<void>) | null>(null);
+  const sendMessageRef = useRef<((q: string, opts?: { interrupt?: boolean }) => Promise<void>) | null>(null);
   const voiceTranscriptRef = useRef<string>('');
   const voiceInterimRef = useRef<string>('');
   const voiceBaseInputRef = useRef<string>('');
   const heardAudioRef = useRef<boolean>(false);
+  const speechAboveSinceRef = useRef<number>(0);
   const lastSoundAtRef = useRef<number>(0);
   const maxListenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -399,7 +569,378 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const hasFinalizedVoiceRef = useRef<boolean>(false);
   const finishWithTranscriptRef = useRef<((rawSpoken: string) => void) | null>(null);
 
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
+
+  const unlockTtsAudio = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!ttsAudioCtxRef.current || ttsAudioCtxRef.current.state === 'closed') {
+      try {
+        ttsAudioCtxRef.current = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        ttsAudioCtxRef.current = new AudioCtx();
+      }
+      ttsNextPlayTimeRef.current = 0;
+    }
+    const ctx = ttsAudioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx;
+  }, []);
+
+  const stopSpeaking = useCallback(() => {
+    ttsSessionIdRef.current += 1;
+    ttsQueueRef.current = [];
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    for (const src of ttsSourcesRef.current) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore already-stopped sources
+      }
+    }
+    ttsSourcesRef.current.clear();
+    ttsNextPlayTimeRef.current = 0;
+    ttsActiveMessageIdRef.current = null;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    speechUtteranceRef.current = null;
+    setSpeakingId(null);
+  }, []);
+
+  const playBrowserSpeechFallback = useCallback((textToSpeak: string, sessionId: number) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (sessionId !== ttsSessionIdRef.current) return;
+    const synth = window.speechSynthesis;
+    const utterance = new SpeechSynthesisUtterance(textToSpeak);
+    const voice = speechVoiceRef.current || chooseProfessionalMaleVoice(synth.getVoices());
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang || 'en-US';
+    } else {
+      utterance.lang = 'en-US';
+    }
+    // Natural pitch/rate avoids robotic formant distortion on browser fallback voices.
+    utterance.pitch = 1.0;
+    utterance.rate = 1.0;
+    utterance.volume = 1;
+    utterance.onstart = () => {
+      if (sessionId === ttsSessionIdRef.current && ttsActiveMessageIdRef.current) {
+        setSpeakingId(ttsActiveMessageIdRef.current);
+      }
+    };
+    utterance.onend = () => {
+      if (speechUtteranceRef.current === utterance) {
+        speechUtteranceRef.current = null;
+        if (
+          sessionId === ttsSessionIdRef.current &&
+          ttsQueueRef.current.length === 0 &&
+          !ttsPumpRunningRef.current
+        ) {
+          setSpeakingId(null);
+        }
+      }
+    };
+    utterance.onerror = () => {
+      if (speechUtteranceRef.current === utterance) {
+        speechUtteranceRef.current = null;
+        if (sessionId === ttsSessionIdRef.current && ttsQueueRef.current.length === 0) {
+          setSpeakingId(null);
+        }
+      }
+    };
+    speechUtteranceRef.current = utterance;
+    synth.speak(utterance);
+  }, []);
+
+  const schedulePcmSamples = useCallback(
+    (ctx: AudioContext, pcmBytes: Uint8Array, sampleRate: number, sessionId: number) => {
+      if (sessionId !== ttsSessionIdRef.current) return;
+      const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+      if (sampleCount <= 0) return;
+
+      const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+      const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        channel[i] = view.getInt16(i * 2, true) / 32768;
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+
+      const startAt = Math.max(ctx.currentTime + 0.015, ttsNextPlayTimeRef.current);
+      ttsNextPlayTimeRef.current = startAt + buffer.duration;
+      ttsSourcesRef.current.add(source);
+
+      if (ttsActiveMessageIdRef.current) {
+        setSpeakingId(ttsActiveMessageIdRef.current);
+      }
+
+      source.onended = () => {
+        ttsSourcesRef.current.delete(source);
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+        if (
+          sessionId === ttsSessionIdRef.current &&
+          ttsSourcesRef.current.size === 0 &&
+          ttsQueueRef.current.length === 0 &&
+          !ttsPumpRunningRef.current
+        ) {
+          ttsNextPlayTimeRef.current = 0;
+          setSpeakingId(null);
+        }
+      };
+
+      source.start(startAt);
+    },
+    []
+  );
+
+  const playSegmentViaStreamOrFallback = useCallback(
+    async (text: string, sessionId: number) => {
+      if (sessionId !== ttsSessionIdRef.current) return;
+
+      if (!ttsConfiguredRef.current) {
+        playBrowserSpeechFallback(text, sessionId);
+        return;
+      }
+
+      const ctx = unlockTtsAudio();
+      const abortCtrl = new AbortController();
+      ttsAbortRef.current = abortCtrl;
+      let playedAnyAudio = false;
+
+      // 1. Primary: low-latency raw L16 PCM stream using studio male voice (Charon)
+      if (ctx) {
+        try {
+          const resp = await fetch('/api/ai/tts/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: abortCtrl.signal,
+            body: JSON.stringify({ text, voice: 'Charon' }),
+          });
+
+          if (resp.ok && resp.body && !resp.headers.get('content-type')?.includes('application/json')) {
+            const sampleRate = Number(resp.headers.get('x-audio-sample-rate')) || 24000;
+            const reader = resp.body.getReader();
+            let carryByte: number | null = null;
+
+            while (sessionId === ttsSessionIdRef.current) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+
+              let chunk: Uint8Array;
+              if (carryByte !== null) {
+                chunk = new Uint8Array(value.byteLength + 1);
+                chunk[0] = carryByte;
+                chunk.set(value, 1);
+                carryByte = null;
+              } else {
+                chunk = value;
+              }
+
+              if (chunk.byteLength % 2 === 1) {
+                carryByte = chunk[chunk.byteLength - 1];
+                chunk = chunk.subarray(0, chunk.byteLength - 1);
+              }
+
+              if (chunk.byteLength >= 2) {
+                playedAnyAudio = true;
+                schedulePcmSamples(ctx, chunk, sampleRate, sessionId);
+              }
+            }
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || sessionId !== ttsSessionIdRef.current) return;
+        } finally {
+          if (ttsAbortRef.current === abortCtrl) {
+            ttsAbortRef.current = null;
+          }
+        }
+      }
+
+      if (playedAnyAudio || sessionId !== ttsSessionIdRef.current) return;
+
+      // 2. Secondary fallback: unary WAV from /api/ai/tts (Charon)
+      if (ctx) {
+        const unaryAbort = new AbortController();
+        ttsAbortRef.current = unaryAbort;
+        try {
+          const resp = await fetch('/api/ai/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: unaryAbort.signal,
+            body: JSON.stringify({ text, voice: 'Charon' }),
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => null);
+            const b64 = typeof data?.audioBase64 === 'string' ? data.audioBase64 : '';
+            if (b64 && sessionId === ttsSessionIdRef.current) {
+              const binary = window.atob(b64);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+              if (sessionId !== ttsSessionIdRef.current) return;
+              const source = ctx.createBufferSource();
+              source.buffer = audioBuffer;
+              source.connect(ctx.destination);
+              const startAt = Math.max(ctx.currentTime + 0.015, ttsNextPlayTimeRef.current);
+              ttsNextPlayTimeRef.current = startAt + audioBuffer.duration;
+              ttsSourcesRef.current.add(source);
+              if (ttsActiveMessageIdRef.current) {
+                setSpeakingId(ttsActiveMessageIdRef.current);
+              }
+              source.onended = () => {
+                ttsSourcesRef.current.delete(source);
+                try {
+                  source.disconnect();
+                } catch {
+                  // ignore
+                }
+                if (
+                  sessionId === ttsSessionIdRef.current &&
+                  ttsSourcesRef.current.size === 0 &&
+                  ttsQueueRef.current.length === 0 &&
+                  !ttsPumpRunningRef.current
+                ) {
+                  ttsNextPlayTimeRef.current = 0;
+                  setSpeakingId(null);
+                }
+              };
+              source.start(startAt);
+              playedAnyAudio = true;
+            }
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || sessionId !== ttsSessionIdRef.current) return;
+        } finally {
+          if (ttsAbortRef.current === unaryAbort) {
+            ttsAbortRef.current = null;
+          }
+        }
+      }
+
+      if (playedAnyAudio || sessionId !== ttsSessionIdRef.current) return;
+
+      // 3. Final fallback: browser voice only if server TTS is unreachable
+      playBrowserSpeechFallback(text, sessionId);
+    },
+    [playBrowserSpeechFallback, schedulePcmSamples, unlockTtsAudio]
+  );
+
+  const pumpTtsQueue = useCallback(async () => {
+    if (ttsPumpRunningRef.current) return;
+    ttsPumpRunningRef.current = true;
+    try {
+      while (ttsQueueRef.current.length > 0) {
+        const next = ttsQueueRef.current.shift();
+        if (!next || next.sessionId !== ttsSessionIdRef.current) continue;
+        await playSegmentViaStreamOrFallback(next.text, next.sessionId);
+      }
+    } finally {
+      ttsPumpRunningRef.current = false;
+      if (
+        ttsSourcesRef.current.size === 0 &&
+        ttsQueueRef.current.length === 0 &&
+        !speechUtteranceRef.current
+      ) {
+        ttsNextPlayTimeRef.current = 0;
+        setSpeakingId(null);
+      }
+    }
+  }, [playSegmentViaStreamOrFallback]);
+
+  const enqueueSpeechSegments = useCallback(
+    (segments: string[], sessionId: number) => {
+      if (!segments.length || sessionId !== ttsSessionIdRef.current) return;
+      for (const seg of segments) {
+        const trimmed = seg.trim();
+        if (trimmed) {
+          ttsQueueRef.current.push({ text: trimmed, sessionId });
+        }
+      }
+      if (ttsActiveMessageIdRef.current) {
+        setSpeakingId(ttsActiveMessageIdRef.current);
+      }
+      void pumpTtsQueue();
+    },
+    [pumpTtsQueue]
+  );
+
+  const speakAssistantMessage = useCallback(
+    (rawText: string, messageId: string) => {
+      const textToSpeak = cleanSpeechText(rawText);
+      if (!textToSpeak) return;
+      stopSpeaking();
+      unlockTtsAudio();
+      const sessionId = ttsSessionIdRef.current;
+      ttsActiveMessageIdRef.current = messageId;
+
+      // Split long replies into natural batches so audio starts immediately without pause
+      const firstBatch = extractReadySpeechSegments(rawText, 0, false, true);
+      const consumedLen = firstBatch.segments.length
+        ? Math.min(rawText.length, firstBatch.nextConsumed)
+        : 0;
+      const tail = extractReadySpeechSegments(
+        rawText,
+        consumedLen,
+        true,
+        firstBatch.segments.length === 0
+      );
+      const allSegments = [...firstBatch.segments, ...tail.segments];
+      enqueueSpeechSegments(allSegments.length ? allSegments : [textToSpeak], sessionId);
+    },
+    [enqueueSpeechSegments, stopSpeaking, unlockTtsAudio]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const synth = window.speechSynthesis;
+    const loadVoices = () => {
+      speechVoiceRef.current = chooseProfessionalMaleVoice(synth.getVoices());
+    };
+    loadVoices();
+    synth.addEventListener?.('voiceschanged', loadVoices);
+    const warmup = window.setTimeout(loadVoices, 250);
+    return () => {
+      window.clearTimeout(warmup);
+      synth.removeEventListener?.('voiceschanged', loadVoices);
+      synth.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+      if (ttsAudioCtxRef.current && ttsAudioCtxRef.current.state !== 'closed') {
+        void ttsAudioCtxRef.current.close().catch(() => {});
+        ttsAudioCtxRef.current = null;
+      }
+    };
+  }, [stopSpeaking]);
+
   const cleanupAudioHardware = useCallback(() => {
+    isMeterActiveRef.current = false;
+    if (recRestartTimerRef.current) {
+      clearTimeout(recRestartTimerRef.current);
+      recRestartTimerRef.current = null;
+    }
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
@@ -416,15 +957,15 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
+    // Keep the granted MediaStream alive (muted) so subsequent clicks never re-prompt.
     if (mediaStreamRef.current) {
-      for (const track of mediaStreamRef.current.getTracks()) {
+      for (const track of mediaStreamRef.current.getAudioTracks()) {
         try {
-          track.stop();
+          track.enabled = false;
         } catch {
           // ignore
         }
       }
-      mediaStreamRef.current = null;
     }
     setMicLevel(0);
   }, []);
@@ -432,11 +973,16 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const stopListening = useCallback(
     (discardAudio = false) => {
       shouldTranscribeOnStopRef.current = !discardAudio;
+      if (recRestartTimerRef.current) {
+        clearTimeout(recRestartTimerRef.current);
+        recRestartTimerRef.current = null;
+      }
       const rec = recognitionRef.current;
       recognitionRef.current = null;
       if (rec) {
         try {
           rec.onresult = null;
+          rec.onspeechend = null;
           rec.onerror = null;
           rec.onend = null;
           rec.stop();
@@ -494,11 +1040,15 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         textareaRef.current.style.height = 'auto';
         textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
       }
-      if (merged && !sending) {
-        void sendMessageRef.current?.(merged);
+      if (merged) {
+        unlockTtsAudio();
+        if (sendingRef.current) {
+          chatAbortRef.current?.abort();
+        }
+        void sendMessageRef.current?.(merged, { interrupt: true });
       }
     },
-    [sending]
+    [unlockTtsAudio]
   );
 
   useEffect(() => {
@@ -562,11 +1112,23 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   );
 
   const toggleVoiceInput = useCallback(async () => {
+    // Always stop AI voice output first so the microphone never hears itself.
+    stopSpeaking();
+    unlockTtsAudio();
+
     if (listening) {
       stopListening(false);
       return;
     }
-    if (transcribing || sending) return;
+    if (transcribing) {
+      setVoiceNotice('Still finishing your previous voice clip — one moment.');
+      return;
+    }
+    if (sendingRef.current) {
+      chatAbortRef.current?.abort();
+      setSending(false);
+      setThinkingPhase(false);
+    }
     if (typeof window === 'undefined') return;
 
     setVoiceNotice(null);
@@ -575,33 +1137,58 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
     voiceInterimRef.current = '';
     audioChunksRef.current = [];
     heardAudioRef.current = false;
+    speechAboveSinceRef.current = 0;
+    recRestartCountRef.current = 0;
     hasFinalizedVoiceRef.current = false;
     shouldTranscribeOnStopRef.current = true;
 
-    let stream: MediaStream | null = null;
-    try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+    let stream: MediaStream | null = getReusableMicStream();
+    if (stream) {
+      for (const track of stream.getAudioTracks()) {
+        try {
+          track.enabled = true;
+        } catch {
+          // ignore
+        }
       }
-    } catch (err: any) {
-      const name = String(err?.name || '');
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setVoiceNotice(
-          'Microphone permission is blocked. Click the lock/mic icon in your browser address bar to allow microphone access.'
-        );
-        return;
+    } else {
+      try {
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          const candidate = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          if (candidate.getAudioTracks().length > 0) {
+            stream = candidate;
+            persistentMicStream = candidate;
+            for (const track of candidate.getAudioTracks()) {
+              track.onended = () => {
+                if (persistentMicStream === candidate) {
+                  persistentMicStream = null;
+                }
+              };
+            }
+          } else {
+            candidate.getTracks().forEach((t) => t.stop());
+          }
+        }
+      } catch (err: any) {
+        const name = String(err?.name || '');
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setVoiceNotice(
+            'Microphone access is blocked by your browser. Click the site icon in your address bar and set Microphone to Allow so it stops asking.'
+          );
+          return;
+        }
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          setVoiceNotice('No microphone detected on this device.');
+          return;
+        }
+        // Fall back to SpeechRecognition only if getUserMedia threw another error
       }
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-        setVoiceNotice('No microphone detected on this device.');
-        return;
-      }
-      // Fall back to SpeechRecognition only if getUserMedia threw another error
     }
 
     const SpeechRec =
@@ -614,9 +1201,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
     setListening(true);
 
-    // 1. Live Web Audio level monitor + smart silence detection
+    // 1. Live Web Audio level monitor + noise-resistant silence detection
     if (stream) {
       mediaStreamRef.current = stream;
+      isMeterActiveRef.current = true;
       try {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtx) {
@@ -637,11 +1225,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           lastSoundAtRef.current = startedAt;
 
           const tick = () => {
-            if (!mediaStreamRef.current) return;
+            if (!isMeterActiveRef.current || !mediaStreamRef.current) return;
             if (audioCtx.state === 'suspended') {
               void audioCtx.resume().catch(() => {});
             }
-            // Time-domain RMS accurately captures human speech energy and drops immediately on silence
             analyser.getByteTimeDomainData(dataArray);
             let sumSq = 0;
             for (let i = 0; i < dataArray.length; i++) {
@@ -653,21 +1240,28 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             setMicLevel(norm);
 
             const now = Date.now();
-            // Briefly calibrate ambient noise floor before speech starts
             if (now - startedAt < 350 && !heardAudioRef.current) {
               floorSamples += 1;
               noiseFloor = noiseFloor + (rms - noiseFloor) / floorSamples;
             }
-            const speechThreshold = Math.max(0.025, Math.min(0.11, noiseFloor * 2.2 + 0.015));
+            const speechThreshold = Math.max(0.032, Math.min(0.12, noiseFloor * 2.8 + 0.018));
             if (rms > speechThreshold) {
-              heardAudioRef.current = true;
+              if (!speechAboveSinceRef.current) {
+                speechAboveSinceRef.current = now;
+              }
+              // Require ~180ms of sustained speech so brief clicks/coughs do not trip auto-stop.
+              if (now - speechAboveSinceRef.current >= 180) {
+                heardAudioRef.current = true;
+              }
               lastSoundAtRef.current = now;
+            } else {
+              speechAboveSinceRef.current = 0;
             }
-            // Auto-stop and send after 1.4s of silence once the user has spoken
+            // Auto-stop and send after 1.8s of silence once real speech has been detected
             if (
               heardAudioRef.current &&
-              now - startedAt > 750 &&
-              now - lastSoundAtRef.current > 1400
+              now - startedAt > 900 &&
+              now - lastSoundAtRef.current > 1800
             ) {
               stopListening(false);
               return;
@@ -680,7 +1274,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         // Non-fatal: continue recording without level meter
       }
 
-      // 2. Reliable MediaRecorder capture for server-side Gemini transcription fallback
+      // 2. Reliable MediaRecorder capture for server-side gemini-3.5-transcribe fallback
       if (typeof MediaRecorder !== 'undefined') {
         try {
           const candidateMimes = [
@@ -718,15 +1312,12 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             voiceTranscriptRef.current = '';
             voiceInterimRef.current = '';
 
-            // If live SpeechRecognition already captured the spoken question, send it immediately
-            // so auto-send is instant and never stalls or fails when server transcription is unavailable.
             if (srText) {
               hasFinalizedVoiceRef.current = true;
               finishWithTranscript(srText);
               return;
             }
 
-            // Otherwise fall back to server-side audio transcription when supported
             const blob = new Blob(chunks, { type: finalMime });
             if (blob.size >= 400) {
               hasFinalizedVoiceRef.current = true;
@@ -738,7 +1329,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
 
           mediaRecorderRef.current = recorder;
           recorder.start(250);
-          // Safety cap: stop automatically after 45 seconds
           maxListenTimerRef.current = setTimeout(() => {
             stopListening(false);
           }, 45_000);
@@ -748,66 +1338,96 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       }
     }
 
-    // 3. Parallel Web SpeechRecognition for instant live captions when supported
+    // 3. Parallel Web SpeechRecognition with automatic restart so mid-sentence pauses never drop listening
     if (SpeechRec) {
-      try {
-        const rec = new SpeechRec();
-        rec.lang = 'en-US';
-        rec.continuous = true;
-        rec.interimResults = true;
-        rec.maxAlternatives = 1;
+      const startRecognitionInstance = () => {
+        if (!shouldTranscribeOnStopRef.current || hasFinalizedVoiceRef.current) return;
+        try {
+          const rec = new SpeechRec();
+          rec.lang = 'en-US';
+          rec.continuous = true;
+          rec.interimResults = true;
+          rec.maxAlternatives = 1;
 
-        rec.onresult = (event: any) => {
-          let finalSeg = '';
-          let interimSeg = '';
-          for (let i = 0; i < event.results.length; i++) {
-            const res = event.results[i];
-            const text = String(res?.[0]?.transcript || '');
-            if (res.isFinal) finalSeg += text + ' ';
-            else interimSeg += text;
-          }
-          voiceTranscriptRef.current = finalSeg.trim();
-          voiceInterimRef.current = interimSeg.trim();
-          const combined = `${voiceBaseInputRef.current}${finalSeg}${interimSeg}`.trimStart();
-          setPromptInput(combined);
-          if (textareaRef.current) {
-            textareaRef.current.style.height = 'auto';
-            textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
-          }
-          // Auto-stop and send after 1.4s of silence once speech captions arrive
-          if (finalSeg.trim() || interimSeg.trim()) {
-            heardAudioRef.current = true;
-            lastSoundAtRef.current = Date.now();
+          rec.onresult = (event: any) => {
+            let finalSeg = '';
+            let interimSeg = '';
+            for (let i = 0; i < event.results.length; i++) {
+              const res = event.results[i];
+              const text = String(res?.[0]?.transcript || '');
+              if (res.isFinal) finalSeg += text + ' ';
+              else interimSeg += text;
+            }
+            voiceTranscriptRef.current = finalSeg.trim();
+            voiceInterimRef.current = interimSeg.trim();
+            const combined = `${voiceBaseInputRef.current}${finalSeg}${interimSeg}`.trimStart();
+            setPromptInput(combined);
+            if (textareaRef.current) {
+              textareaRef.current.style.height = 'auto';
+              textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
+            }
+            if (finalSeg.trim() || interimSeg.trim()) {
+              heardAudioRef.current = true;
+              lastSoundAtRef.current = Date.now();
+              if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+              silenceTimerRef.current = setTimeout(() => {
+                silenceTimerRef.current = null;
+                if (shouldTranscribeOnStopRef.current && heardAudioRef.current) {
+                  stopListening(false);
+                }
+              }, 1800);
+            }
+          };
+
+          rec.onspeechend = () => {
+            const hasWords = Boolean(
+              voiceTranscriptRef.current.trim() || voiceInterimRef.current.trim()
+            );
+            if (!shouldTranscribeOnStopRef.current || !hasWords) return;
             if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
             silenceTimerRef.current = setTimeout(() => {
               silenceTimerRef.current = null;
               if (shouldTranscribeOnStopRef.current && heardAudioRef.current) {
                 stopListening(false);
               }
-            }, 1400);
-          }
-        };
+            }, 950);
+          };
 
-        rec.onspeechend = () => {
-          if (!shouldTranscribeOnStopRef.current || !heardAudioRef.current) return;
-          if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-          silenceTimerRef.current = setTimeout(() => {
-            silenceTimerRef.current = null;
-            if (shouldTranscribeOnStopRef.current && heardAudioRef.current) {
-              stopListening(false);
+          rec.onerror = (evt: any) => {
+            const code = String(evt?.error || '');
+            // Keep MediaRecorder running so gemini-3.5-transcribe still captures the question.
+            if (code === 'not-allowed' || code === 'service-not-allowed') {
+              recRestartCountRef.current = 99;
             }
-          }, 700);
-        };
+            recognitionRef.current = null;
+          };
 
-        rec.onerror = () => {
-          // Do not abort MediaRecorder when SpeechRecognition fails inside iframes/browsers
-          recognitionRef.current = null;
-        };
+          rec.onend = () => {
+            recognitionRef.current = null;
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+              // Chrome ends SpeechRecognition early after brief pauses — restart transparently.
+              if (
+                shouldTranscribeOnStopRef.current &&
+                !hasFinalizedVoiceRef.current &&
+                recRestartCountRef.current < 5
+              ) {
+                recRestartCountRef.current += 1;
+                if (recRestartTimerRef.current) clearTimeout(recRestartTimerRef.current);
+                recRestartTimerRef.current = setTimeout(() => {
+                  recRestartTimerRef.current = null;
+                  if (
+                    mediaRecorderRef.current &&
+                    mediaRecorderRef.current.state !== 'inactive' &&
+                    shouldTranscribeOnStopRef.current &&
+                    !hasFinalizedVoiceRef.current
+                  ) {
+                    startRecognitionInstance();
+                  }
+                }, 120);
+              }
+              return;
+            }
 
-        rec.onend = () => {
-          recognitionRef.current = null;
-          // If there is no MediaRecorder running, finalize from SpeechRecognition text
-          if (!mediaRecorderRef.current) {
             const srText = `${voiceTranscriptRef.current} ${voiceInterimRef.current}`.trim();
             voiceTranscriptRef.current = '';
             voiceInterimRef.current = '';
@@ -817,24 +1437,27 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               hasFinalizedVoiceRef.current = true;
               finishWithTranscript(srText);
             }
-          }
-        };
+          };
 
-        recognitionRef.current = rec;
-        rec.start();
-      } catch {
-        recognitionRef.current = null;
-      }
+          recognitionRef.current = rec;
+          rec.start();
+        } catch {
+          recognitionRef.current = null;
+        }
+      };
+
+      startRecognitionInstance();
     }
   }, [
     cleanupAudioHardware,
     finishWithTranscript,
     listening,
     promptInput,
-    sending,
     stopListening,
+    stopSpeaking,
     transcribeAudioBlob,
     transcribing,
+    unlockTtsAudio,
   ]);
 
   useEffect(() => {
@@ -843,8 +1466,12 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data && typeof data.configured === 'boolean') {
+          const ttsReady = typeof data.ttsConfigured === 'boolean' ? data.ttsConfigured : false;
+          ttsConfiguredRef.current = ttsReady;
           setAiStatus({
             configured: data.configured,
+            ttsConfigured: ttsReady,
+            ttsVoice: typeof data.ttsVoice === 'string' ? data.ttsVoice : 'Charon',
             model: String(data.model || 'gemma-4-31b-it'),
             liveFeed: Boolean(data.liveFeed),
             wholeMarket: Boolean(data.wholeMarket),
@@ -921,10 +1548,34 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       questionText: string,
       overrideEval?: EvaluationResult | null,
       overrideHoldDays?: number,
-      resetHistory = false
+      resetHistory = false,
+      interrupt = false
     ) => {
       const trimmed = questionText.trim();
-      if (!trimmed || (sending && !resetHistory)) return;
+      if (!trimmed || (sendingRef.current && !resetHistory && !interrupt)) return;
+
+      stopSpeaking();
+      unlockTtsAudio();
+      const speechSessionId = ttsSessionIdRef.current;
+      const streamingMsgId = `a-live-${Date.now()}`;
+      ttsActiveMessageIdRef.current = streamingMsgId;
+      let speechConsumedLength = 0;
+      let speechStarted = false;
+
+      const flushLiveSpeech = (text: string, isFinal: boolean) => {
+        if (speechSessionId !== ttsSessionIdRef.current) return;
+        const { segments, nextConsumed } = extractReadySpeechSegments(
+          text,
+          speechConsumedLength,
+          isFinal,
+          !speechStarted
+        );
+        speechConsumedLength = nextConsumed;
+        if (segments.length > 0) {
+          speechStarted = true;
+          enqueueSpeechSegments(segments, speechSessionId);
+        }
+      };
 
       const targetEval = overrideEval !== undefined ? overrideEval : attachedEvaluation;
       const targetHoldDays = overrideHoldDays ?? attachedHoldDays;
@@ -946,6 +1597,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       setThinkingPhase(true);
       setThinkingStage('Thinking...');
       setSending(true);
+      sendingRef.current = true;
 
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
@@ -1004,6 +1656,8 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
               accumulated += event.content;
               setThinkingPhase(false);
               setStreamingContent(accumulated);
+              // Start speaking the first completed line/sentence immediately during streaming.
+              flushLiveSpeech(accumulated, false);
             } else if (event.type === 'done') {
               if (event.model) activeModel = String(event.model);
               if (typeof event.content === 'string' && event.content.trim()) {
@@ -1013,7 +1667,6 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
             } else if (event.type === 'error') {
               streamErrorMsg = String(event.error || 'AI request failed.');
             } else if (typeof event.reply === 'string' && event.reply.trim()) {
-              // Handle plain JSON response if proxy converted stream
               accumulated = event.reply.trim();
               if (event.model) activeModel = String(event.model);
               streamDone = true;
@@ -1058,7 +1711,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
           }
         }
 
-        // Automatic fallback to non-streaming /api/ai/explain if stream yielded no text (e.g. proxy buffering or old route)
+        // Automatic fallback to non-streaming /api/ai/explain if stream yielded no text
         if (!accumulated.trim() && !controller.signal.aborted) {
           const fallbackRes = await fetch('/api/ai/explain', {
             method: 'POST',
@@ -1098,6 +1751,14 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         };
         setMessages((prev) => [...prev, assistantMsg]);
         setStreamingContent('');
+        // Rebind live playback indicator to the committed message without restarting audio.
+        if (speechSessionId === ttsSessionIdRef.current) {
+          ttsActiveMessageIdRef.current = assistantMsg.id;
+          if (speechStarted) {
+            setSpeakingId(assistantMsg.id);
+          }
+        }
+        flushLiveSpeech(assistantMsg.content, true);
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
           if (accumulated.trim()) {
@@ -1120,6 +1781,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       } finally {
         if (chatAbortRef.current === controller) {
           setSending(false);
+          sendingRef.current = false;
           setThinkingPhase(false);
         }
       }
@@ -1130,14 +1792,16 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       aiStatus?.model,
       attachedEvaluation,
       attachedHoldDays,
+      enqueueSpeechSegments,
       messages,
-      sending,
+      stopSpeaking,
+      unlockTtsAudio,
     ]
   );
 
   useEffect(() => {
-    sendMessageRef.current = async (q: string) => {
-      await sendMessage(q);
+    sendMessageRef.current = async (q: string, opts?: { interrupt?: boolean }) => {
+      await sendMessage(q, undefined, undefined, false, Boolean(opts?.interrupt));
     };
   }, [sendMessage]);
 
@@ -1211,17 +1875,20 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
   const handleStop = () => {
     chatAbortRef.current?.abort();
     stopListening();
+    stopSpeaking();
   };
 
   const handleNewChat = () => {
     chatAbortRef.current?.abort();
-    stopListening();
+    stopListening(true);
+    stopSpeaking();
     setMessages([]);
     setStreamingContent('');
     setThinkingPhase(false);
     setChatError(null);
     setVoiceNotice(null);
     setSending(false);
+    sendingRef.current = false;
   };
 
   const handleDetachStock = () => {
@@ -1386,7 +2053,10 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                 <button
                   key={prompt}
                   type="button"
-                  onClick={() => void sendMessage(prompt)}
+                  onClick={() => {
+                    unlockTtsAudio();
+                    void sendMessage(prompt);
+                  }}
                   className="px-3 py-2.5 bg-[#121723] hover:bg-[#181f2f] border border-[#222a3c] hover:border-cyan-500/40 rounded-lg text-[11.5px] text-slate-300 hover:text-white text-left transition-colors cursor-pointer"
                 >
                   {prompt}
@@ -1433,7 +2103,17 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
                         <Sparkles className="w-3 h-3" />
                         Maqsud AI
                       </span>
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => speakingId === msg.id ? stopSpeaking() : speakAssistantMessage(msg.content, msg.id)}
+                          className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${speakingId === msg.id ? 'text-cyan-300' : 'text-slate-400 hover:text-cyan-300'}`}
+                          title={speakingId === msg.id ? 'Stop speaking' : 'Speak this answer'}
+                          aria-label={speakingId === msg.id ? 'Stop speaking' : 'Speak this answer'}
+                        >
+                          {speakingId === msg.id ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                          <span>{speakingId === msg.id ? 'Stop' : 'Speak'}</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleCopy(msg.id, msg.content)}
@@ -1551,6 +2231,7 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          unlockTtsAudio();
           if (listening) {
             stopListening(false);
             return;
@@ -1562,13 +2243,13 @@ export const AiExplainerView: React.FC<AiExplainerViewProps> = ({
         <button
           type="button"
           onClick={() => void toggleVoiceInput()}
-          disabled={sending || transcribing}
+          disabled={transcribing}
           className={`px-3 py-2.5 border rounded-lg inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer disabled:opacity-40 ${
             listening
               ? 'bg-[#F23645]/20 border-[#F23645]/60 text-[#F23645]'
               : 'bg-[#1E222D] hover:bg-[#2A2E39] border-[#363A45] text-[#B2B5BE] hover:text-[#F0F3FA]'
           }`}
-          title={listening ? 'Stop listening & transcribe' : 'Talk to Maqsud AI'}
+          title={listening ? 'Stop listening & send' : 'Talk to Maqsud AI'}
           aria-label={listening ? 'Stop listening' : 'Talk to Maqsud AI'}
         >
           {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
