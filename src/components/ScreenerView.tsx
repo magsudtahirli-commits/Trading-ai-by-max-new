@@ -89,8 +89,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
   const [scanError, setScanError] = useState<string | null>(null);
   const [progress, setProgress] = useState({ analyzed: 0, total: 0, matches: 0 });
   const [results, setResults] = useState<ScreenerRow[]>([]);
-  const [exactTickers, setExactTickers] = useState<Set<string>>(() => new Set());
-  const [fillingClosest, setFillingClosest] = useState(false);
   const [tableSearch, setTableSearch] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(200);
   const [selectedRow, setSelectedRow] = useState<ScreenerRow | null>(null);
@@ -139,8 +137,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
     setScanning(true);
     setScanError(null);
     setResults([]);
-    setExactTickers(new Set());
-    setFillingClosest(false);
     setVisibleLimit(200);
     setSelectedRow(null);
     setProgress({ analyzed: 0, total: 0, matches: 0 });
@@ -189,126 +185,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       let chunkIndex = 0;
       const MAX_CONSECUTIVE_ERRORS = 5;
       const MAX_CHUNKS = 120;
-      let fallbackStarted = false;
-      let closestPool: ScreenerRow[] = [];
-
-      const reqTargetPct = filterOptions.targetProfitPct ?? 0;
-      const usedStrictFilter =
-        reqTargetPct > 0 ||
-        filterOptions.signalChoice === '1' ||
-        filterOptions.signalChoice === '4' ||
-        filterOptions.signalChoice === '2' ||
-        filterOptions.signalChoice === '3';
-      const fallbackPrioritizeHighBeta =
-        reqTargetPct >= (filterOptions.holdDays === 0 ? 1.5 : 5);
-
-      const buildMergedRows = () => {
-        const exactRows = sortScreenerRows(Array.from(seenMap.values()));
-        if (closestPool.length === 0) return exactRows;
-        const needed = Math.max(0, 30 - exactRows.length);
-        if (needed === 0) return exactRows;
-        const extras = closestPool.filter((r) => !seenMap.has(r.Ticker)).slice(0, Math.max(30, needed));
-        return [...exactRows, ...extras];
-      };
-
-      const triggerClosestFallback = (currentExactRows: ScreenerRow[]) => {
-        if (!usedStrictFilter || fallbackStarted) return;
-        const targetFillCount = Math.max(30 - currentExactRows.length, 0);
-        if (targetFillCount <= 0) return;
-        fallbackStarted = true;
-
-        const exactUpper = new Set(currentExactRows.map((r) => r.Ticker.toUpperCase()));
-        const wantsStrong =
-          filterOptions.signalChoice === '1' || filterOptions.signalChoice === '4';
-        const widenedChoice =
-          filterOptions.signalChoice === '1'
-            ? '2'
-            : filterOptions.signalChoice === '4'
-            ? '3'
-            : filterOptions.signalChoice;
-        setFillingClosest(true);
-        void (async () => {
-          try {
-            const fallbackRes = await fetch('/api/screener/stream', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                ...filterOptions,
-                signalChoice: widenedChoice,
-                targetProfitPct: 0,
-                prioritizeHighBeta: fallbackPrioritizeHighBeta,
-                asOf: ttPayload.asOf,
-                asOfTimezone: ttPayload.asOfTimezone,
-                startOffset: 0,
-                maxAnalyze: 500,
-                chunkMs: 12000,
-                maxPrice: isFinite(filterOptions.maxPrice) ? filterOptions.maxPrice : null,
-              }),
-              signal: controller.signal,
-            });
-            if (!fallbackRes.ok || !fallbackRes.body) return;
-            const fReader = fallbackRes.body.getReader();
-            const fDecoder = new TextDecoder();
-            let fBuf = '';
-            const fMap = new Map<string, ScreenerRow>();
-            while (true) {
-              const { done: fDone, value: fVal } = await fReader.read();
-              if (fDone) break;
-              fBuf += fDecoder.decode(fVal, { stream: true });
-              const fLines = fBuf.split('\n');
-              fBuf = fLines.pop() || '';
-              for (const fLine of fLines) {
-                const fTrim = fLine.trim();
-                if (!fTrim) continue;
-                let fEvt: any;
-                try {
-                  fEvt = JSON.parse(fTrim);
-                } catch {
-                  continue;
-                }
-                if (Array.isArray(fEvt.newRows)) {
-                  for (const r of fEvt.newRows as ScreenerRow[]) {
-                    if (!exactUpper.has(r.Ticker.toUpperCase())) fMap.set(r.Ticker, r);
-                  }
-                }
-                if (Array.isArray(fEvt.results)) {
-                  for (const r of fEvt.results as ScreenerRow[]) {
-                    if (!exactUpper.has(r.Ticker.toUpperCase())) fMap.set(r.Ticker, r);
-                  }
-                }
-              }
-            }
-            const ranked = Array.from(fMap.values());
-            ranked.sort((a, b) => {
-              if (wantsStrong) {
-                const aStrong = a.Signal.includes('STRONG') ? 1 : 0;
-                const bStrong = b.Signal.includes('STRONG') ? 1 : 0;
-                if (bStrong !== aStrong) return bStrong - aStrong;
-              }
-              if (reqTargetPct > 0) {
-                const aProj = Math.abs(a.ProjectedPricePct ?? a.ExpectedMovePct ?? 0);
-                const bProj = Math.abs(b.ProjectedPricePct ?? b.ExpectedMovePct ?? 0);
-                if (Math.abs(bProj - aProj) > 0.05) return bProj - aProj;
-              }
-              if (b.Confidence !== a.Confidence) return b.Confidence - a.Confidence;
-              return b.RankScore - a.RankScore;
-            });
-            closestPool = ranked;
-            if (!controller.signal.aborted) {
-              const merged = buildMergedRows();
-              setExactTickers(new Set(seenMap.keys()));
-              setResults(merged);
-              if (merged.length > 0) {
-                setSelectedRow((prev) => prev || merged[0]);
-              }
-            }
-          } catch {
-            // ignore abort/network error on optional fill pass
-          } finally {
-            if (!controller.signal.aborted) setFillingClosest(false);
-          }
-        })();
-      };
 
       const sleepAbortableClient = (ms: number) =>
         new Promise<void>((resolve) => {
@@ -336,10 +212,9 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
         });
         if (pendingSort) {
           pendingSort = false;
-          const merged = buildMergedRows();
-          setExactTickers(new Set(seenMap.keys()));
-          setResults(merged);
-          setSelectedRow((prev) => prev || merged[0] || null);
+          const sortedRows = sortScreenerRows(Array.from(seenMap.values()));
+          setResults(sortedRows);
+          setSelectedRow((prev) => prev || sortedRows[0] || null);
         }
       };
 
@@ -392,36 +267,23 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               setScanStatus(
                 `Scanning ${nextOff.toLocaleString()} / ${latestProgress.total.toLocaleString()} (${holdHorizon.label})...`
               );
-              if (
-                seenMap.size === 0 &&
-                latestProgress.analyzed > 0 &&
-                reqTargetPct >= (filterOptions.holdDays === 0 ? 10 : 15)
-              ) {
-                triggerClosestFallback([]);
-              }
             } else {
               receivedDone = true;
               const finalRows = sortScreenerRows(Array.from(seenMap.values()));
-              const mergedFinal = buildMergedRows();
               const finalAnalyzed =
                 latestProgress.total > 0 && !evt.aborted ? latestProgress.total : latestProgress.analyzed;
               latestProgress = { ...latestProgress, analyzed: finalAnalyzed, matches: finalRows.length };
               setProgress(latestProgress);
-              setExactTickers(new Set(seenMap.keys()));
-              setResults(mergedFinal);
-              if (mergedFinal.length > 0) {
-                setSelectedRow((prev) => prev || mergedFinal[0]);
+              setResults(finalRows);
+              if (finalRows.length > 0) {
+                setSelectedRow((prev) => prev || finalRows[0]);
               }
               setScanStatus(
                 evt.aborted
                   ? `Stopped early · ${finalRows.length} exact match(es)`
                   : `Completed · ${finalRows.length} exact match(es)`
               );
-              onUpdateTabTitle?.(`${defaultTitle} (${mergedFinal.length})`);
-
-              if (finalRows.length < 30 && (!evt.aborted || latestProgress.analyzed > 0)) {
-                triggerClosestFallback(finalRows);
-              }
+              onUpdateTabTitle?.(`${defaultTitle} (${finalRows.length})`);
             }
           };
 
@@ -680,9 +542,6 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
       r.Signal.toLowerCase().includes(q)
     );
   });
-  const exactMatchCount = results.filter((r) => exactTickers.has(r.Ticker)).length;
-  const closestFillCount = Math.max(0, results.length - exactMatchCount);
-
   const knownSectors = universeInfo?.sectors?.length
     ? universeInfo.sectors
     : [
@@ -1136,10 +995,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
               SCAN RESULTS ({holdHorizon.shortLabel.toUpperCase()} · {SIGNAL_CHOICES_MAP[signalChoice]?.label})
             </h3>
             <span className="text-[10px] font-mono text-slate-400 tabular-nums">
-              {closestFillCount > 0
-                ? `${exactMatchCount} exact · +${closestFillCount} closest`
-                : `${results.length} match(es)`}
-              {fillingClosest ? ' · loading more...' : ''}
+              {results.length} match(es)
               {selectedVolRatings.length > 0
                 ? ` · Vol ${selectedVolRatings.join(',')}/10`
                 : ''}
@@ -1161,7 +1017,7 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
 
         {results.length === 0 ? (
           <div className="p-6 flex flex-col items-center justify-center gap-2 text-slate-400 font-mono text-[10.5px] text-center">
-            {scanning || fillingClosest ? (
+            {scanning ? (
               <>
                 <RefreshCw className="w-5 h-5 text-cyan-400 animate-spin" />
                 <span>Evaluating live market data across US exchanges... Matches appear here in real time.</span>
