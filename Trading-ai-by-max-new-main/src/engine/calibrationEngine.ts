@@ -597,18 +597,8 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
     dryVolDamp *
     compBoost;
 
-  const mfeExpectedDrive =
-    !lowVolDead && empiricalP50Mfe > 0
-      ? (0.58 * empiricalP50Mfe + 0.42 * empiricalP68Mfe) *
-        (exhaustedChase ? 0.38 : 0.44 + 0.42 * expDrive) *
-        clamp(0.78 + 0.28 * confFrac, 0.72, 1.08) *
-        mlFactor
-      : 0;
-  const rawCloseBlended = Math.max(
-    0.48 * shrunkAnalog + 0.52 * theoExpected,
-    mfeExpectedDrive > 0 ? 0.46 * theoExpected + 0.54 * mfeExpectedDrive : 0
-  );
-  // Allow expanding catalysts and healthy high-MFE trends to reach calibrated horizon excursion while keeping calm/dry setups grounded
+  const rawCloseBlended = 0.48 * shrunkAnalog + 0.52 * theoExpected;
+  // Keep the horizon-close forecast separate from intrahorizon maximum favorable excursion.
   const expCapMult = isIntradayTf
     ? lowVolDead || exhaustedChase
       ? 0.2
@@ -621,7 +611,6 @@ export function predictHorizonCalibratedMove(input: CalibratedMoveInput): Projec
   const absMoveCap = Math.max(
     empiricalP50AbsClose * (lowVolDead ? 0.8 : exhaustedChase ? 0.88 : 0.94 + 0.24 * expDrive),
     shrunkAnalog * (0.95 + 0.18 * expDrive),
-    mfeExpectedDrive * 1.15,
     horVolScaled * expCapMult
   );
   const netExpected = Math.max(0.15, Math.min(absMoveCap, rawCloseBlended) - roundTripCost * 0.5);
